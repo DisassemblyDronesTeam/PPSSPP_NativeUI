@@ -22,3 +22,6 @@
 void __NetResolverShutdown();
 
 void Register_sceNetResolver();
+
+int sceNetResolverInit();
+extern bool g_netResolverInitialized;

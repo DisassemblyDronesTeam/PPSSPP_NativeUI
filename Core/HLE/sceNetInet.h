@@ -125,6 +125,8 @@ extern const char *const defaultNetSSID;
 
 void Register_sceNetInet();
 
+int sceNetInetInit();
+
 void __NetInetInit();
 void __NetInetShutdown();
 void __NetInetDoState(PointerWrap &p, bool hasState, bool hasErrno);

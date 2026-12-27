@@ -264,7 +264,7 @@ void __NetInetShutdown() {
 	g_inetLastErrno.clear();
 }
 
-static int sceNetInetInit() {
+int sceNetInetInit() {
 	INET_CHECK_STACK();
 	if (netInetInited)
 		return hleLogError(Log::sceNet, SCE_NET_INET_ERROR_ALREADY_INITIALIZED);

@@ -1700,6 +1700,11 @@ static u32 sceUtilityLoadNetModule(MIPSState *mips, u32 module) {
 		} else {
 			mod_list.push_back("flash0:/kd/pspnet_adhoc_discover.prx");
 		}
+	} else if (module == 3) {
+		// PSP_NET_MODULE_INET on pspsdk
+		mod_list.push_back("flash0:/kd/pspnet_inet.prx");
+		mod_list.push_back("flash0:/kd/pspnet_apctl.prx");
+		mod_list.push_back("flash0:/kd/pspnet_resolver.prx");
 	}
 
 	for (const char *mod_path : mod_list) {

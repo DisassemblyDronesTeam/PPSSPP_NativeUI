@@ -496,6 +496,7 @@ void RegisterAllModules() {
 	Register_sceLcdc_driver();
 	Register_sceNp9660_driver();
 	Register_sceUmdMan_driver();
+	Register_sceNetAdhocAuth_lib();
 
 	// Not ready to enable this due to apparent softlocks in Patapon 3.
 	// Register_sceNpMatching2();

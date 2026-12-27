@@ -174,3 +174,7 @@ struct InfraDNSConfig {
 };
 
 const InfraDNSConfig &GetInfraDNSConfig();
+
+// Initialize the HLE net stack when LLE utility.prx loads fake pspnet*.prx modules, so firmware
+// dialogs like netconf_plugin.prx see a ready stack. Games using HLE dialogs init it themselves.
+void EnsureFirmwareNetModuleInit(MIPSState *mips, const char *path, bool initNetStack);

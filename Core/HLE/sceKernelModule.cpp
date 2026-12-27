@@ -43,6 +43,7 @@
 #include "Core/HLE/Plugins.h"
 #include "Core/HLE/ReplaceTables.h"
 #include "Core/HLE/sceDisplay.h"
+#include "Core/HLE/sceNet.h"
 #include "Core/Reporting.h"
 #include "Core/Loaders.h"
 #include "Core/MIPS/MIPS.h"
@@ -1890,7 +1891,7 @@ static void LoadArkXmbCtrl() {
 }
 
 static void LoadVshKernelModules() {
-	// These 11 are small, simple kernel drivers (a few KB to ~100KB of code each) that don't
+	// These are small, simple kernel drivers (a few KB to ~100KB of code each) that don't
 	// declare their own module_start_thread_stacksize, so each start thread gets the kernel
 	// module default of 0x1000.
 	static const char *const vshSmallKernelModulePaths[] = {
@@ -1906,6 +1907,9 @@ static void LoadVshKernelModules() {
 		"flash0:/kd/wlanfirm_01g.prx",
 		"flash0:/kd/utility.prx",
 		"flash0:/kd/impose_01g.prx",
+		// Game Sharing's netplay client and transfer plugin import sceNetAdhocDownload;
+		// sceUtilityLoadNetModule fakes this library, so load the real PRX in VSH.
+		"flash0:/kd/pspnet_adhoc_download.prx",
 	};
 	for (const char *path : vshSmallKernelModulePaths) {
 		const std::string resolved = ResolveVshModelModule(path);
@@ -3619,6 +3623,7 @@ u32 sceKernelLoadModule(MIPSState *mips, const char *name, u32 flags, u32 option
 			}
 
 			// TODO: It would be more ideal to allocate memory for this module.
+			EnsureFirmwareNetModuleInit(mips, name, g_lleUtilityFirmwareActive || g_runningVSH);
 			return hleLogInfo(Log::Loader, module->GetUID(), "created fake module");
 		}
 	}

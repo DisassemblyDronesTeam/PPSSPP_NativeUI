@@ -29,9 +29,11 @@ typedef struct MatchingArgs {
 #pragma pack(pop)
 #endif
 
+class MIPSState;
 class PointerWrap;
 
 int NetAdhocMatching_Term();
+int sceNetAdhocMatchingInit(MIPSState *mips, u32 memsize);
 
 void DoNetAdhocMatchingInited(PointerWrap &p);
 void DoNetAdhocMatchingThreads(PointerWrap &p);

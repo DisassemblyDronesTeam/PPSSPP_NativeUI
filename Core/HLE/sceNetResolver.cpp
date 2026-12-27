@@ -64,9 +64,9 @@ static std::unordered_map<u32, NetResolver> g_netResolvers;
 
 // Only decides what a second sceNetResolverInit returns: the other calls work without Init, also
 // after Term (pspautotests net/inet/offline). Outrun 2006 relies on that.
-static bool g_netResolverInitialized = false;
+bool g_netResolverInitialized = false;
 
-static int sceNetResolverInit() {
+int sceNetResolverInit() {
 	// Hardcoded mHostToAlias entries here have been moved to the infra-dns.json file.
 	if (g_netResolverInitialized) {
 		return hleLogError(Log::sceNet, 0x80000020, "already initialized");

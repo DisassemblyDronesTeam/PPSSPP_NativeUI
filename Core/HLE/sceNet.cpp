@@ -24,6 +24,7 @@
 #include "Common/Net/SocketCompat.h"
 #include "Common/Data/Text/Parsers.h"
 #include "Common/Data/Text/StringWriter.h"
+#include "Common/StringUtils.h"
 #include "Common/Data/Text/I18n.h"
 #include "Common/File/VFS/VFS.h"
 #include "Common/File/FileUtil.h"
@@ -1098,6 +1099,56 @@ static int sceNetInit(MIPSState *mips, u32 poolSize, u32 calloutPri, u32 callout
 	auto n = GetI18NCategory(I18NCat::NETWORKING);
 
 	return hleLogDebug(Log::sceNet, 0);
+}
+
+static int sceNetApctlInit(MIPSState *mips, int stackSize, int initPriority);
+
+static void EnsureNetCoreInit(MIPSState *mips) {
+	if (!g_netInited)
+		sceNetInit(mips, 0x20000, 0x20, 0x1000, 0x20, 0x1000);
+}
+
+void EnsureFirmwareNetModuleInit(MIPSState *mips, const char *path, bool initNetStack) {
+	if (!initNetStack)
+		return;
+
+	// LLE utility.prx loads the pspnet*.prx libraries as fake modules, so their initialization
+	// never runs. Without this, LLE netconf_plugin.prx calls sceNetApctlGetState before
+	// ApctlThread exists and reports an internal error.
+	if (equals(path, "flash0:/kd/pspnet.prx")) {
+		EnsureNetCoreInit(mips);
+	} else if (equals(path, "flash0:/kd/pspnet_apctl.prx")) {
+		EnsureNetCoreInit(mips);
+		if (!g_netApctlInited)
+			sceNetApctlInit(mips, 0x1000, 0x20);
+	} else if (equals(path, "flash0:/kd/pspnet_inet.prx")) {
+		EnsureNetCoreInit(mips);
+		if (!netInetInited)
+			sceNetInetInit();
+	} else if (equals(path, "flash0:/kd/pspnet_resolver.prx")) {
+		if (!g_netResolverInitialized)
+			sceNetResolverInit();
+	} else if (equals(path, "flash0:/kd/pspnet_adhoc.prx")) {
+		EnsureNetCoreInit(mips);
+		if (!netAdhocInited)
+			sceNetAdhocInit(mips);
+	} else if (equals(path, "flash0:/kd/pspnet_adhocctl.prx")) {
+		EnsureNetCoreInit(mips);
+		if (!netAdhocctlInited) {
+			u32 productAddr = AllocUser(sizeof(SceNetAdhocctlAdhocId), false, "FirmwareAdhocId");
+			SceNetAdhocctlAdhocId *product = Memory::IsValidRange(productAddr, sizeof(SceNetAdhocctlAdhocId)) ? (SceNetAdhocctlAdhocId *)Memory::GetPointerWriteUnchecked(productAddr) : nullptr;
+			if (product) {
+				memset(product, 0, sizeof(SceNetAdhocctlAdhocId));
+				product->type = 1;
+				std::string discID = g_paramSFO.GetDiscID();
+				memcpy(product->data, discID.c_str(), std::min(ADHOCCTL_ADHOCID_LEN, (int)discID.size()));
+			}
+			sceNetAdhocctlInit(mips, 0x1000, 0x20, productAddr);
+		}
+	} else if (equals(path, "flash0:/kd/pspnet_adhoc_matching.prx")) {
+		if (!netAdhocMatchingInited)
+			sceNetAdhocMatchingInit(mips, 0x4000);
+	}
 }
 
 // Free(delete) thread info / data. 

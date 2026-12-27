@@ -165,6 +165,7 @@ int NetAdhocctl_Term();
 int NetAdhocctl_GetState();
 int NetAdhocctl_Create(const char* groupName);
 int NetAdhocDiscover_GetStatus();
+void Register_sceNetAdhocAuth_lib();
 void Register_sceNetAdhocctl_lib();
 void Register_sceNetIfhandle_lib();
 

@@ -6050,6 +6050,26 @@ const HLEFunction sceNetIfhandle_lib[] = {
 	{0X76BAD213, &WrapI_U<sceNetIfhandle_lib_Free>,                    "sceNetFreeInternal",                     'i', "x",       HLE_KERNEL_SYSCALL },
 };
 
+// Game Sharing's sceVshGSPlugin_Module imports these two sceNetAdhocAuth_lib functions.
+// The firmware module's service start is a no-op and its auth setup calls sceNetIfhandle_driver,
+// whose firmware driver needs sceWlanDrv_driver. Stub the two calls netplay_client_plugin makes.
+static int sceNetAdhocAuth_lib_CheckService() {
+	return hleLogInfo(Log::sceNet, 0);
+}
+
+static int sceNetAdhocAuth_lib_StartService(u32 arg0, u32 arg1, u32 arg2, u32 paramAddr) {
+	return hleLogInfo(Log::sceNet, 0, "arg0=%08x arg1=%08x arg2=%08x param=%08x", arg0, arg1, arg2, paramAddr);
+}
+
+const HLEFunction sceNetAdhocAuth_lib[] = {
+	{0X2E6AA271, &WrapI_V<sceNetAdhocAuth_lib_CheckService>,           "sceNetAdhocAuth_lib_CheckService",        'i', ""     },
+	{0X89F2A732, &WrapI_UUUU<sceNetAdhocAuth_lib_StartService>,        "sceNetAdhocAuth_lib_StartService",        'i', "xxxx" },
+};
+
+void Register_sceNetAdhocAuth_lib() {
+	RegisterHLEModule("sceNetAdhocAuth_lib", ARRAY_SIZE(sceNetAdhocAuth_lib), sceNetAdhocAuth_lib);
+}
+
 void Register_sceNetAdhocctl_lib() {
 	RegisterHLEModule("sceNetAdhocctl_lib", ARRAY_SIZE(sceNetAdhocctl_lib), sceNetAdhocctl_lib);
 }
