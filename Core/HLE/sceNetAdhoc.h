@@ -135,6 +135,8 @@ void Register_sceNetAdhocDiscover();
 void Register_sceNetAdhocctl();
 
 
+u32 sceNetAdhocInit(MIPSState *mips);
+
 void __NetAdhocInit();
 void __NetAdhocShutdown();
 void __NetAdhocDoState(PointerWrap &p);
