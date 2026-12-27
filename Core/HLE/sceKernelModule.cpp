@@ -1037,6 +1037,10 @@ static bool UtilityFirmwareNid(u32 nid) {
 	case 0xB62A4061:  // sceUtilitySavedataErrShutdownStart
 	case 0xED0FAD38:  // sceUtilitySavedataErrUpdate
 	case 0x88BC7406:  // sceUtilitySavedataErrGetStatus
+	case 0xC492F751:  // sceUtilityGameSharingInitStart
+	case 0xEFC6F80F:  // sceUtilityGameSharingShutdownStart
+	case 0x7853182D:  // sceUtilityGameSharingUpdate
+	case 0x946963F3:  // sceUtilityGameSharingGetStatus
 		return true;
 	default:
 		return false;
@@ -1652,6 +1656,10 @@ static bool IsVshOnlyModuleName(std::string_view modname) {
 		"scePaf_Module",
 		"sceVshCommonGui_Module",
 		"sceVshCommonUtil_Module",
+		// Game Sharing's real flash0 modules: the auth plugin imports sceMemab_driver,
+		// and sceVshGSPlugin_Module calls sceNetAdhocAuth_lib, so both need real exports.
+		"sceMemab",
+		"sceNetAdhocAuth_Service",
 	};
 	for (const char *name : vshOnlyModules) {
 		if (equalsNoCase(modname, name))

@@ -294,6 +294,11 @@ static int SysMemForKernel_53D50AC2(u32 key) {
 	return hleLogDebug(Log::sceKernel, 0x800200d6);
 }
 
+// sysmem.prx returns this constant; pspnet_adhoc_auth.prx stores it in its context.
+static u32 SysMemForKernel_C886B169() {
+	return hleLogDebug(Log::sceKernel, 0x06060110);
+}
+
 const HLEFunction SysMemForKernel[] = {
 	{ 0X96A3CE2C, &WrapI_U<sceKernelSetRebootKernel>,              "sceKernelSetRebootKernel",           'i', "x",     HLE_KERNEL_SYSCALL },
 	{ 0X1404C1AA, &WrapI_I<sceKernelSetUmdCacheOn>,                "sceKernelSetUmdCacheOn",             'i', "i",     HLE_KERNEL_SYSCALL },
@@ -336,6 +341,7 @@ const HLEFunction SysMemForKernel[] = {
 	{ 0xE860BE8F, &WrapI_IU<sceKernelQueryMemoryBlockInfo>,        "sceKernelQueryMemoryBlockInfo",       'i', "ix",    HLE_KERNEL_SYSCALL },
 	{ 0x2A8B8B2D, &WrapI_U<SysMemForKernel_2A8B8B2D>,              "SysMemForKernel_2A8B8B2D",            'i', "x",     HLE_KERNEL_SYSCALL },
 	{ 0x53D50AC2, &WrapI_U<SysMemForKernel_53D50AC2>,              "SysMemForKernel_53D50AC2",            'i', "x",     HLE_KERNEL_SYSCALL },
+	{ 0xC886B169, &WrapU_V<SysMemForKernel_C886B169>,              "SysMemForKernel_C886B169",            'x', "",      HLE_KERNEL_SYSCALL },
 };
 
 void Register_SysMemForKernel() {
