@@ -1554,8 +1554,10 @@ int NetAdhocMatching_Term() {
 			context = next;
 		}
 		contexts = NULL;
+		deleteMatchingEvents();
 		matchingThreads.clear();
 	}
+	netAdhocMatchingInited = false;
 
 	return 0;
 }

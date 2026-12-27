@@ -49,6 +49,7 @@
 #include "Core/CoreTiming.h"
 #include "Core/Instance.h"
 #include "Core/HLE/sceKernel.h"
+#include "Core/HLE/sceKernelModule.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/sceUtility.h"
 #include "Core/HLE/sceNetAdhoc.h"
@@ -103,6 +104,7 @@ static void ApctlResetScans();
 static InfraDNSConfig g_infraDNSConfig;
 
 static u32 Net_Term();
+static u32 Net_TermInternal(bool shutdown);
 static int NetApctl_Term();
 static void NetApctl_InitDefaultInfo();
 static void NetApctl_InitInfo(int confId);
@@ -694,7 +696,7 @@ void __NetShutdown() {
 	}
 
 	// Network Cleanup
-	Net_Term();
+	Net_TermInternal(true);
 
 	__NetResolverShutdown();
 	__NetInetShutdown();
@@ -993,16 +995,24 @@ static inline void FreeUser(u32 &addr) {
 	addr = 0;
 }
 
-u32 Net_Term() {
-	// May also need to Terminate netAdhocctl and netAdhoc to free some resources & threads, since the game (ie. GTA:VCS, Wipeout Pulse, etc) might not have called
-	// them before calling sceNetTerm and causing them to behave strangely on the next sceNetInit & sceNetAdhocInit
-	NetAdhocctl_Term();
+static u32 Net_TermInternal(bool shutdown) {
+	// The VSH's vshmain refcounts the network libraries and netconf_plugin.prx never calls any
+	// sceNet*Init itself, so Game Sharing calling sceNetTerm must not tear down the VSH's
+	// apctl/inet/resolver stack. Explicit Term calls and kernel shutdown still clean up.
+	// Adhoc matching and adhoc are Game Sharing's own, so clear them in case its init failed
+	// partway and left the libraries initialized for the next attempt.
 	NetAdhocMatching_Term();
 	NetAdhoc_Term();
-	
-	// TODO: Not implemented yet
-	NetApctl_Term();
-	//NetInet_Term();
+	if (shutdown || !__KernelIsRunningVSH()) {
+		// May also need to Terminate netAdhocctl and netAdhoc to free some resources & threads, since the game (ie. GTA:VCS, Wipeout Pulse, etc) might not have called
+		// them before calling sceNetTerm and causing them to behave strangely on the next sceNetInit & sceNetAdhocInit
+		NetAdhocctl_Term();
+
+		// TODO: Not implemented yet
+		NetApctl_Term();
+		__NetInetShutdown();
+		__NetResolverShutdown();
+	}
 
 	// Library is initialized
 	if (g_netInited) {
@@ -1027,6 +1037,10 @@ u32 Net_Term() {
 
 	g_infraDNSConfig = {};
 	return 0;
+}
+
+u32 Net_Term() {
+	return Net_TermInternal(false);
 }
 
 static u32 sceNetTerm() {
@@ -1099,56 +1113,6 @@ static int sceNetInit(MIPSState *mips, u32 poolSize, u32 calloutPri, u32 callout
 	auto n = GetI18NCategory(I18NCat::NETWORKING);
 
 	return hleLogDebug(Log::sceNet, 0);
-}
-
-static int sceNetApctlInit(MIPSState *mips, int stackSize, int initPriority);
-
-static void EnsureNetCoreInit(MIPSState *mips) {
-	if (!g_netInited)
-		sceNetInit(mips, 0x20000, 0x20, 0x1000, 0x20, 0x1000);
-}
-
-void EnsureFirmwareNetModuleInit(MIPSState *mips, const char *path, bool initNetStack) {
-	if (!initNetStack)
-		return;
-
-	// LLE utility.prx loads the pspnet*.prx libraries as fake modules, so their initialization
-	// never runs. Without this, LLE netconf_plugin.prx calls sceNetApctlGetState before
-	// ApctlThread exists and reports an internal error.
-	if (equals(path, "flash0:/kd/pspnet.prx")) {
-		EnsureNetCoreInit(mips);
-	} else if (equals(path, "flash0:/kd/pspnet_apctl.prx")) {
-		EnsureNetCoreInit(mips);
-		if (!g_netApctlInited)
-			sceNetApctlInit(mips, 0x1000, 0x20);
-	} else if (equals(path, "flash0:/kd/pspnet_inet.prx")) {
-		EnsureNetCoreInit(mips);
-		if (!netInetInited)
-			sceNetInetInit();
-	} else if (equals(path, "flash0:/kd/pspnet_resolver.prx")) {
-		if (!g_netResolverInitialized)
-			sceNetResolverInit();
-	} else if (equals(path, "flash0:/kd/pspnet_adhoc.prx")) {
-		EnsureNetCoreInit(mips);
-		if (!netAdhocInited)
-			sceNetAdhocInit(mips);
-	} else if (equals(path, "flash0:/kd/pspnet_adhocctl.prx")) {
-		EnsureNetCoreInit(mips);
-		if (!netAdhocctlInited) {
-			u32 productAddr = AllocUser(sizeof(SceNetAdhocctlAdhocId), false, "FirmwareAdhocId");
-			SceNetAdhocctlAdhocId *product = Memory::IsValidRange(productAddr, sizeof(SceNetAdhocctlAdhocId)) ? (SceNetAdhocctlAdhocId *)Memory::GetPointerWriteUnchecked(productAddr) : nullptr;
-			if (product) {
-				memset(product, 0, sizeof(SceNetAdhocctlAdhocId));
-				product->type = 1;
-				std::string discID = g_paramSFO.GetDiscID();
-				memcpy(product->data, discID.c_str(), std::min(ADHOCCTL_ADHOCID_LEN, (int)discID.size()));
-			}
-			sceNetAdhocctlInit(mips, 0x1000, 0x20, productAddr);
-		}
-	} else if (equals(path, "flash0:/kd/pspnet_adhoc_matching.prx")) {
-		if (!netAdhocMatchingInited)
-			sceNetAdhocMatchingInit(mips, 0x4000);
-	}
 }
 
 // Free(delete) thread info / data. 
@@ -1439,11 +1403,13 @@ int NetApctl_Term() {
 
 	// Cleanup Apctl resources
 	// Delete fake PSP Thread
-	if (apctlThreadID != 0) {
+	// kernelObjects may already have been cleared during a Shutdown, and the thread may have been
+	// deleted or never created, so check before stopping it.
+	if (apctlThreadID > 0 && strcmp(__KernelGetThreadName(apctlThreadID), "ERROR") != 0) {
 		__KernelStopThread(apctlThreadID, SCE_KERNEL_ERROR_THREAD_TERMINATED, "ApctlThread stopped");
 		__KernelDeleteThread(apctlThreadID, SCE_KERNEL_ERROR_THREAD_TERMINATED, "ApctlThread deleted");
-		apctlThreadID = 0;
 	}
+	apctlThreadID = 0;
 
 	// Clear out handlers.
 	apctlHandlers.clear();
@@ -2020,8 +1986,56 @@ static int sceNetApctlDelInternal03Handler(u32 handlerID) {
 	return NetApctl_DelHandler(handlerID);
 }
 
-static int sceNetApctl_lib2_69745F0A(int handlerId) {
-	return hleLogError(Log::sceNet, 0, "unimplemented");
+// Allocates (or recovers after a savestate load) a persistent guest buffer under a known tag.
+static bool EnsureGuestBuffer(u32 &addr, const char *tag, u32 size) {
+	if (addr != 0 && strcmp(userMemory.GetBlockTag(addr), tag) != 0)
+		addr = 0;
+	if (addr == 0) {
+		u32 newAddr = AllocUser(size, false, tag);
+		if (newAddr == 0)
+			return false;
+		addr = newAddr;
+	}
+	return Memory::IsValidRange(addr, size);
+}
+
+static bool EnsureGuestString(u32 &addr, const char *tag, const char *value) {
+	const u32 size = (u32)strlen(value) + 1;
+	if (!EnsureGuestBuffer(addr, tag, size))
+		return false;
+	Memory::MemcpyUnchecked(addr, value, size);
+	NotifyMemInfo(MemBlockFlags::WRITE, addr, size, tag);
+	return true;
+}
+
+// pspnet_apctl.prx's lib2 export: on an initialized library it writes a pointer to its
+// profile-name string through the argument and returns 0. netconf_plugin.prx checks that
+// result and then requires the string to be non-empty before it can connect.
+static int sceNetApctl_lib2_69745F0A(u32 outPtr) {
+	if (!g_netApctlInited) {
+		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_NOT_INITIALIZED, "apctl not initialized");
+	}
+	if (!Memory::IsValidRange(outPtr, 4)) {
+		return hleLogError(Log::sceNet, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "invalid argument");
+	}
+
+	static u32 profileNameAddr = 0;
+	if (!EnsureGuestBuffer(profileNameAddr, "ApctlProfileName", APCTL_PROFILENAME_MAXLEN)) {
+		return hleLogError(Log::sceNet, SCE_KERNEL_ERROR_NO_MEMORY, "unable to allocate profile name");
+	}
+
+	char name[APCTL_PROFILENAME_MAXLEN] = {};
+	if (netApctlInfo.name[0] != '\0') {
+		truncate_cpy(name, sizeof(name), netApctlInfo.name);
+	} else {
+		const std::string fallback = defaultNetConfigName + std::to_string(std::max(1, netApctlInfoId));
+		truncate_cpy(name, sizeof(name), fallback.c_str());
+	}
+	Memory::MemcpyUnchecked(profileNameAddr, name, APCTL_PROFILENAME_MAXLEN);
+	NotifyMemInfo(MemBlockFlags::WRITE, profileNameAddr, APCTL_PROFILENAME_MAXLEN, "ApctlProfileName");
+	Memory::WriteUnchecked_U32(profileNameAddr, outPtr);
+	NotifyMemInfo(MemBlockFlags::WRITE, outPtr, 4, "ApctlProfileNamePtr");
+	return hleLogDebug(Log::sceNet, 0, "profile = %s", name);
 }
 
 static int sceNetApctl_lib2_4C19731F(MIPSState *mips, int code, u32 pInfoAddr) {
@@ -2122,7 +2136,27 @@ static int sceBSMan_ED295515() {
 	return hleLogDebug(Log::sceNet, 1);
 }
 
+// Real vshmain's vsh/f9c0f933 fills this 0x18-byte struct, and netconf_plugin.prx reads it
+// back when setting up the OSK plugin used by the network connection screens.
 static int vsh_F9C0F933(u32 a0) {
+	if (!Memory::IsValidRange(a0, 0x18)) {
+		return hleLogError(Log::sceNet, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "invalid struct");
+	}
+
+	static u32 oskPluginPrxAddr = 0;
+	static u32 oskPluginRcoAddr = 0;
+	if (!EnsureGuestString(oskPluginPrxAddr, "vshOskPluginPrx", "flash0:/vsh/module/osk_plugin.prx") ||
+		!EnsureGuestString(oskPluginRcoAddr, "vshOskPluginRco", "flash0:/vsh/resource/osk_plugin.rco")) {
+		return hleLogError(Log::sceNet, SCE_KERNEL_ERROR_NO_MEMORY, "unable to allocate osk paths");
+	}
+
+	Memory::WriteUnchecked_U32(1, a0 + 0x00);
+	Memory::WriteUnchecked_U32(oskPluginPrxAddr, a0 + 0x04);
+	Memory::WriteUnchecked_U32(oskPluginPrxAddr, a0 + 0x08);
+	Memory::WriteUnchecked_U32(oskPluginRcoAddr, a0 + 0x0c);
+	Memory::WriteUnchecked_U32(oskPluginRcoAddr, a0 + 0x10);
+	Memory::WriteUnchecked_U32(0x5f000, a0 + 0x14);
+	NotifyMemInfo(MemBlockFlags::WRITE, a0, 0x18, "vsh_F9C0F933");
 	return hleLogDebug(Log::sceNet, 0);
 }
 
@@ -2170,7 +2204,7 @@ const HLEFunction sceNetApctl[] = {
 	{0XE11BAFAB, &WrapI_U<sceNetApctlDelInternalHandler>,       "sceNetApctlDelInternalHandler",   'i', "x"    },
 	{0XA7BB73DF, &WrapI_UU<sceNetApctlAddInternal03Handler>,    "sceNetApctlAddInternal03Handler", 'i', "xx"   },
 	{0X6F5D2981, &WrapI_U<sceNetApctlDelInternal03Handler>,     "sceNetApctlDelInternal03Handler", 'i', "x"    },
-	{0X69745F0A, &WrapI_I<sceNetApctl_lib2_69745F0A>,           "sceNetApctl_lib2_69745F0A",       'i', "i"    },
+	{0X69745F0A, &WrapI_U<sceNetApctl_lib2_69745F0A>,           "sceNetApctl_lib2_69745F0A",       'i', "x"    },
 	{0X4C19731F, &WrapI_IU<sceNetApctl_lib2_4C19731F>,          "sceNetApctl_lib2_4C19731F",       'i', "ix"   },
 	{0XB3CF6849, &WrapI_V<sceNetApctlScan>,                     "sceNetApctlScan",                 'i', ""     },
 	{0X0C7FFA5C, &WrapI_UU<sceNetApctlGetBSSDescIDList>,        "sceNetApctlGetBSSDescIDList",     'i', "xx"   },

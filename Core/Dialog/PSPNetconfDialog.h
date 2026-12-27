@@ -63,4 +63,5 @@ private:
 
 	bool showNoWlanNotice_ = false;
 	bool jsonReady_ = false;
+	bool adhocInitAttempted_ = false;
 };

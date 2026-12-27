@@ -21,6 +21,7 @@
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Core/Config.h"
+#include "Core/System.h"
 #include "Core/MemMapHelpers.h"
 #include "Core/Util/PPGeDraw.h"
 #include "Core/HLE/HLE.h"
@@ -86,6 +87,7 @@ int PSPNetconfDialog::Init(u32 paramAddr) {
 	connResult = -1;
 	scanInfosAddr = 0;
 	scanStep = 0;
+	adhocInitAttempted_ = false;
 	startTime = (u64)(time_now_d() * 1000000.0);
 	showNoWlanNotice_ = !g_Config.bEnableWlan;
 
@@ -215,7 +217,31 @@ int PSPNetconfDialog::Update(int animSpeed) {
 		EndDraw();
 	}
 	else if (request.netAction == NETCONF_CONNECT_ADHOC || request.netAction == NETCONF_CREATE_ADHOC || request.netAction == NETCONF_JOIN_ADHOC) {
-		int state = NetAdhocctl_GetState();
+		if (!netAdhocctlInited && !adhocInitAttempted_) {
+			adhocInitAttempted_ = true;
+			if (!g_Config.bEnableWlan) {
+				connResult = SCE_NET_ADHOCCTL_ERROR_WLAN_SWITCH_OFF;
+			} else {
+				u32 productAddr = userMemory.Alloc(sizeof(SceNetAdhocctlAdhocId), false, "NetconfAdhocId");
+				if (productAddr == (u32)-1)
+					productAddr = 0;
+				if (Memory::IsValidRange(productAddr, sizeof(SceNetAdhocctlAdhocId))) {
+					SceNetAdhocctlAdhocId *product = (SceNetAdhocctlAdhocId *)Memory::GetPointerWriteUnchecked(productAddr);
+					memset(product, 0, sizeof(SceNetAdhocctlAdhocId));
+					product->type = 1;
+					const std::string discID = g_paramSFO.GetDiscID();
+					memcpy(product->data, discID.c_str(), std::min(ADHOCCTL_ADHOCID_LEN, (int)discID.size()));
+				}
+				const int initResult = hleCall(sceNetAdhocctl, int, sceNetAdhocctlInit, currentMIPS, 0x1000, 0x20, productAddr);
+				if (productAddr != 0 && productAddr != (u32)-1)
+					userMemory.Free(productAddr);
+				if (initResult < 0) {
+					ERROR_LOG(Log::sceUtility, "Netconf: sceNetAdhocctlInit failed: %08x", initResult);
+					connResult = initResult;
+				}
+			}
+		}
+		int state = netAdhocctlInited ? NetAdhocctl_GetState() : ADHOCCTL_STATE_DISCONNECTED;
 		bool timedout = (state == ADHOCCTL_STATE_DISCONNECTED && now - startTime > NET_CONNECT_TIMEOUT);
 
 		UpdateFade(animSpeed);
@@ -244,7 +270,7 @@ int PSPNetconfDialog::Update(int animSpeed) {
 				DisplayButtons(DS_BUTTON_CANCEL, di->T("Cancel"));
 
 			// KHBBS will first enter the arena using NETCONF_CONNECT_ADHOC (auto-create group when not exist yet?), but when the event started the event's creator use NETCONF_CREATE_ADHOC while the joining players use NETCONF_JOIN_ADHOC
-			if (request.NetconfData.IsValid()) {
+			if (request.NetconfData.IsValid() && netAdhocctlInited) {
 				if (state == ADHOCCTL_STATE_DISCONNECTED) {
 					switch (request.netAction)
 					{
@@ -410,6 +436,7 @@ void PSPNetconfDialog::DoState(PointerWrap &p) {
 		// it again (it's cached).
 		startTime = (u64)(time_now_d() * 1000000.0);
 		jsonReady_ = false;
+		adhocInitAttempted_ = false;
 		if (ReadStatus() != SCE_UTILITY_STATUS_NONE) {
 			StartInfraJsonDownload();
 		}

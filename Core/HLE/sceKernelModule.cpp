@@ -43,7 +43,6 @@
 #include "Core/HLE/Plugins.h"
 #include "Core/HLE/ReplaceTables.h"
 #include "Core/HLE/sceDisplay.h"
-#include "Core/HLE/sceNet.h"
 #include "Core/Reporting.h"
 #include "Core/Loaders.h"
 #include "Core/MIPS/MIPS.h"
@@ -3623,7 +3622,6 @@ u32 sceKernelLoadModule(MIPSState *mips, const char *name, u32 flags, u32 option
 			}
 
 			// TODO: It would be more ideal to allocate memory for this module.
-			EnsureFirmwareNetModuleInit(mips, name, g_lleUtilityFirmwareActive || g_runningVSH);
 			return hleLogInfo(Log::Loader, module->GetUID(), "created fake module");
 		}
 	}
