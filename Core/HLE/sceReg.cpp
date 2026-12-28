@@ -847,7 +847,7 @@ static const KeyValue tree_CONFIG_DATE[] = {
 
 // Dump of /CONFIG/NETWORK/ADHOC
 static const KeyValue tree_CONFIG_NETWORK_ADHOC[] = {
-	{ "channel", ValueType::INT, "", (int)0x0 },  // decimal: 0
+	{ "channel", ValueType::INT, "", (int)0x0, nullptr, &g_Config.iWlanAdhocChannel },  // decimal: 0
 	{ "ssid_prefix", ValueType::STR, "PSP", 4 },
 };
 

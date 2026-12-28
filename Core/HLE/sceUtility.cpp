@@ -50,7 +50,6 @@
 #include "Core/HLE/sceAtrac.h"
 #include "Core/HLE/sceUtility.h"
 #include "Core/HLE/sceNet.h"
-#include "Core/HLE/sceNetAdhoc.h"
 #include "Core/HLE/sceReg.h"
 
 #include "Core/Dialog/PSPDialog.h"
@@ -1624,19 +1623,10 @@ static u32 sceUtilityGetSystemParamInt(u32 id, u32 destaddr) {
 	u32 param = 0;
 	switch (id) {
 	case PSP_SYSTEMPARAM_ID_INT_ADHOC_CHANNEL:
+		// Hardware returns 0 with the value unchanged (0 for Automatic) even after adhocctl is
+		// initialized. Returning 0x800ADF4 here made firmware netconf_plugin show its internal
+		// error dialog when connecting. Ad hoc scan info reports channel 11 for Automatic.
 		param = g_Config.iWlanAdhocChannel;
-		// Only once adhocctl is up. The FIXME below wondered whether this error depends on that,
-		// and it does - utility/systemparam gets a plain 0 out of the hardware before any adhoc
-		// module is initialized, which is the state nearly every game asks this in.
-		if (param == PSP_SYSTEMPARAM_ADHOC_CHANNEL_AUTOMATIC && netAdhocctlInited) {
-			// FIXME: Actually.. it's always returning 0x800ADF4 regardless using Auto channel or Not, and regardless the connection state either,
-			//        Not sure whether this error code only returned after Adhocctl Initialized (ie. netAdhocctlInited) or also before initialized.
-			// FIXME: Outputted channel (might be unchanged?) either 0 when not connected to a group yet (ie. adhocctlState == ADHOCCTL_STATE_DISCONNECTED),
-			//        or -1 (0xFFFFFFFF) when a scan is in progress (ie. adhocctlState == ADHOCCTL_STATE_SCANNING),
-			//        or 0x60 early when in connected state (ie. adhocctlState == ADHOCCTL_STATE_CONNECTED) right after Creating a group, regardless the channel settings.
-			Memory::WriteOrException_U32(param, destaddr);
-			return 0x800ADF4;
-		}
 		break;
 	case PSP_SYSTEMPARAM_ID_INT_WLAN_POWERSAVE:
 		param = g_Config.bWlanPowerSave?PSP_SYSTEMPARAM_WLAN_POWERSAVE_ON:PSP_SYSTEMPARAM_WLAN_POWERSAVE_OFF;
