@@ -22,6 +22,7 @@
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Core/Config.h"
 #include "Core/System.h"
+#include "Core/ELF/ParamSFO.h"
 #include "Core/MemMapHelpers.h"
 #include "Core/Util/PPGeDraw.h"
 #include "Core/HLE/HLE.h"
@@ -222,7 +223,8 @@ int PSPNetconfDialog::Update(int animSpeed) {
 			if (!g_Config.bEnableWlan) {
 				connResult = SCE_NET_ADHOCCTL_ERROR_WLAN_SWITCH_OFF;
 			} else {
-				u32 productAddr = userMemory.Alloc(sizeof(SceNetAdhocctlAdhocId), false, "NetconfAdhocId");
+				u32 productSize = (u32)sizeof(SceNetAdhocctlAdhocId);
+				u32 productAddr = userMemory.Alloc(productSize, false, "NetconfAdhocId");
 				if (productAddr == (u32)-1)
 					productAddr = 0;
 				if (Memory::IsValidRange(productAddr, sizeof(SceNetAdhocctlAdhocId))) {
