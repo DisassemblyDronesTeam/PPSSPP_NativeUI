@@ -1660,6 +1660,9 @@ static bool IsVshOnlyModuleName(std::string_view modname) {
 		// and sceVshGSPlugin_Module calls sceNetAdhocAuth_lib, so both need real exports.
 		"sceMemab",
 		"sceNetAdhocAuth_Service",
+		// Game Sharing loads pspnet_adhoc_download.prx itself and netplay_client_plugin
+		// imports sceNetAdhocDownload, so it can't be the fake empty module.
+		"sceNetAdhocDownload_Library",
 	};
 	for (const char *name : vshOnlyModules) {
 		if (equalsNoCase(modname, name))
@@ -1906,9 +1909,6 @@ static void LoadVshKernelModules() {
 		"flash0:/kd/wlanfirm_01g.prx",
 		"flash0:/kd/utility.prx",
 		"flash0:/kd/impose_01g.prx",
-		// Game Sharing's netplay client and transfer plugin import sceNetAdhocDownload;
-		// sceUtilityLoadNetModule fakes this library, so load the real PRX in VSH.
-		"flash0:/kd/pspnet_adhoc_download.prx",
 	};
 	for (const char *path : vshSmallKernelModulePaths) {
 		const std::string resolved = ResolveVshModelModule(path);
@@ -3601,6 +3601,10 @@ u32 sceKernelLoadModule(MIPSState *mips, const char *name, u32 flags, u32 option
 
 	for (size_t i = 0; i < ARRAY_SIZE(lieAboutSuccessModules); i++) {
 		if (!strcmp(name, lieAboutSuccessModules[i].path)) {
+			// A VSH-only module has to be loaded for real so its exports resolve.
+			if (g_runningVSH && IsVshOnlyModuleName(lieAboutSuccessModules[i].name)) {
+				break;
+			}
 			PSPModule *module = new PSPModule();
 			kernelObjects.Create(module);
 			loadedModules.insert(module->GetUID());
