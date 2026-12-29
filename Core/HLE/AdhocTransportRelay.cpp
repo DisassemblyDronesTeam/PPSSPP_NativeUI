@@ -318,8 +318,12 @@ int RelayTransport::PdpSendTo(int id, const SceNetEtherAddr *mac, uint16_t dport
 	return SOCKET_ERROR;
 }
 
-// Blocks received from the relay are queued and released at the PSP's block spacing. The queue holds
-// up to the socket's buffer size, so a receiver that stops reading still holds the sender back.
+// Blocks received from the relay are queued and released at the PSP's block spacing. Drain the relay
+// into this queue past the socket's buffer size, so a slow reader does not leave the last blocks in TCP
+// or on the relay when the sender closes. The bound still keeps a receiver that never reads from
+// buffering without limit.
+static const size_t RELAY_PTP_QUEUE_LIMIT_BYTES = 16 * 1024 * 1024;
+
 struct RelayPtpBlock {
 	std::vector<u8> data;
 	u64 readableAt;
@@ -449,7 +453,7 @@ static int relayPtpDead(AdhocSocket *sock, RelayPtpQueue &queue, const char *whe
 // Takes the blocks that have arrived. Returns AEMU_POSTOFFICE_CLIENT_SESSION_DEAD once the session has ended.
 static int fillRelayPtpQueue(AdhocSocket *sock) {
 	RelayPtpQueue &queue = relayPtpQueues[sock];
-	size_t limit = std::max(sock->buffer_size, (u32)1);
+	size_t limit = std::max<size_t>((size_t)sock->buffer_size, RELAY_PTP_QUEUE_LIMIT_BYTES);
 	while (queue.bytes < limit) {
 		int next = ptp_peek_next_size(sock->postofficeHandle);
 		if (next == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD) {
