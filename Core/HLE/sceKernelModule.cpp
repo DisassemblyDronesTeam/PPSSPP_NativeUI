@@ -1671,8 +1671,20 @@ static bool IsVshOnlyModuleName(std::string_view modname) {
 	return false;
 }
 
+// Game Sharing in a game (not just the VSH) runs the firmware utility.prx, which loads
+// pspnet_adhoc_download.prx itself and then starts the netplay plugins that import
+// sceNetAdhocDownload. The other modules in the VSH-only list stay faked in game mode:
+// the HLE auth stubs cover them, and the real auth driver needs sceWlanDrv_driver.
+static bool ShouldLoadVshOnlyModuleReal(std::string_view modname) {
+	if (!IsVshOnlyModuleName(modname))
+		return false;
+	if (g_runningVSH)
+		return true;
+	return g_lleUtilityFirmwareActive && equalsNoCase(modname, "sceNetAdhocDownload_Library");
+}
+
 static bool ShouldHLEModuleForLoad(std::string_view modname, bool *wasDisabledManually = nullptr) {
-	if (g_runningVSH && IsVshOnlyModuleName(modname)) {
+	if (ShouldLoadVshOnlyModuleReal(modname)) {
 		if (wasDisabledManually)
 			*wasDisabledManually = false;
 		return false;
@@ -3602,7 +3614,7 @@ u32 sceKernelLoadModule(MIPSState *mips, const char *name, u32 flags, u32 option
 	for (size_t i = 0; i < ARRAY_SIZE(lieAboutSuccessModules); i++) {
 		if (!strcmp(name, lieAboutSuccessModules[i].path)) {
 			// A VSH-only module has to be loaded for real so its exports resolve.
-			if (g_runningVSH && IsVshOnlyModuleName(lieAboutSuccessModules[i].name)) {
+			if (ShouldLoadVshOnlyModuleReal(lieAboutSuccessModules[i].name)) {
 				break;
 			}
 			PSPModule *module = new PSPModule();
