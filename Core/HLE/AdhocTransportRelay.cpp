@@ -333,6 +333,21 @@ struct RelayPtpQueue {
 	bool offNetworkLogged = false;
 	bool deadLogged = false;
 	bool firstBlockLogged = false;
+	// Temporary Game Sharing diagnostics.
+	u64 arrivedBytes = 0;
+	u64 readBytes = 0;
+	u64 sentBytes = 0;
+	u64 sendCalls = 0;
+	u64 sendWouldBlocks = 0;
+	u64 recvCalls = 0;
+	u64 readCalls = 0;
+	u64 statCalls = 0;
+	int lastRecvLen = 0;
+	double lastStatusLogAt = 0.0;
+	bool firstRecvLogged = false;
+	bool firstReadLogged = false;
+	bool fullLogged = false;
+	bool sendBlockedLogged = false;
 };
 
 static std::map<const AdhocSocket *, RelayPtpQueue> relayPtpQueues;
@@ -372,9 +387,15 @@ static int ptp_send_postoffice(int idx, const void *data, int *len) {
 		*len = AEMU_POSTOFFICE_PTP_BLOCK_MAX;
 	}
 
+	RelayPtpQueue &queue = relayPtpQueues[internal];
 	int ptp_send_status = ptp_send(internal->postofficeHandle, (const char *)data, *len, true);
 	if (ptp_send_status == AEMU_POSTOFFICE_CLIENT_OK) {
 		ptpNoteSend(internal, *len);
+		queue.sentBytes += (u64)*len;
+		queue.sendCalls++;
+		if (queue.sendCalls == 1) {
+			ERROR_LOG(Log::sceNet, "RelayDiag: PTP send first send id=%d lport=%u pport=%u peer=%s len=%d buf=%u", internal->data.ptp.id, internal->data.ptp.lport, internal->data.ptp.pport, mac2str(&internal->data.ptp.paddr).c_str(), *len, (unsigned)internal->buffer_size);
+		}
 	}
 	if (ptp_send_status == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD) {
 		// the session is dead, need to be reflected to the other side
@@ -384,6 +405,11 @@ static int ptp_send_postoffice(int idx, const void *data, int *len) {
 		return SOCKET_ERROR;
 	}
 	if (ptp_send_status == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK) {
+		queue.sendWouldBlocks++;
+		if (!queue.sendBlockedLogged) {
+			queue.sendBlockedLogged = true;
+			ERROR_LOG(Log::sceNet, "RelayDiag: PTP send would block id=%d lport=%u pport=%u peer=%s len=%d sent=%llu calls=%llu wouldBlocks=%llu buf=%u", internal->data.ptp.id, internal->data.ptp.lport, internal->data.ptp.pport, mac2str(&internal->data.ptp.paddr).c_str(), *len, (unsigned long long)queue.sentBytes, (unsigned long long)queue.sendCalls, (unsigned long long)queue.sendWouldBlocks, (unsigned)internal->buffer_size);
+		}
 		return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
 	}
 	if (ptp_send_status == AEMU_POSTOFFICE_CLIENT_OUT_OF_MEMORY) {
@@ -450,11 +476,16 @@ static int fillRelayPtpQueue(AdhocSocket *sock) {
 		}
 		queue.lastReadableAt = block.readableAt;
 		queue.bytes += len;
+		queue.arrivedBytes += (u64)len;
 		if (!queue.firstBlockLogged) {
 			queue.firstBlockLogged = true;
 			ERROR_LOG(Log::sceNet, "RelayDiag: first PTP block arrived id=%d lport=%u pport=%u peer=%s len=%d", sock->data.ptp.id, sock->data.ptp.lport, sock->data.ptp.pport, mac2str(&sock->data.ptp.paddr).c_str(), len);
 		}
 		queue.blocks.push_back(std::move(block));
+	}
+	if (queue.bytes >= limit && !queue.fullLogged) {
+		queue.fullLogged = true;
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP recv queue full id=%d lport=%u pport=%u peer=%s queued=%zu blocks=%zu limit=%zu arrived=%llu read=%llu recvCalls=%llu", sock->data.ptp.id, sock->data.ptp.lport, sock->data.ptp.pport, mac2str(&sock->data.ptp.paddr).c_str(), queue.bytes, queue.blocks.size(), limit, (unsigned long long)queue.arrivedBytes, (unsigned long long)queue.readBytes, (unsigned long long)queue.recvCalls);
 	}
 	return 0;
 }
@@ -502,8 +533,14 @@ static int ptp_recv_postoffice(int idx, void *data, int *len) {
 		return SOCKET_ERROR;
 	}
 
-	int fill = fillRelayPtpQueue(internal);
 	RelayPtpQueue &queue = relayPtpQueues[internal];
+	queue.recvCalls++;
+	queue.lastRecvLen = *len;
+	if (!queue.firstRecvLogged) {
+		queue.firstRecvLogged = true;
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP recv first call id=%d lport=%u pport=%u peer=%s state=%d len=%d queued=%zu blocks=%zu", internal->data.ptp.id, internal->data.ptp.lport, internal->data.ptp.pport, mac2str(&internal->data.ptp.paddr).c_str(), internal->data.ptp.state, *len, queue.bytes, queue.blocks.size());
+	}
+	int fill = fillRelayPtpQueue(internal);
 	size_t readable = relayPtpReadable(queue);
 	if (readable == 0) {
 		// What arrived before the other side closed is still delivered (pspautotests net/adhoc/pair/ptpclose).
@@ -529,6 +566,12 @@ static int ptp_recv_postoffice(int idx, void *data, int *len) {
 		}
 	}
 	*len = (int)copied;
+	queue.readBytes += (u64)copied;
+	queue.readCalls++;
+	if (!queue.firstReadLogged) {
+		queue.firstReadLogged = true;
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP recv first read id=%d lport=%u pport=%u peer=%s len=%zu queued=%zu blocks=%zu arrived=%llu", internal->data.ptp.id, internal->data.ptp.lport, internal->data.ptp.pport, mac2str(&internal->data.ptp.paddr).c_str(), copied, queue.bytes, queue.blocks.size(), (unsigned long long)queue.arrivedBytes);
+	}
 	return 0;
 }
 
@@ -738,6 +781,12 @@ void RelayTransport::Poll() {
 		AdhocSocket *sock = adhocSockets[i];
 		if (sock != NULL && sock->type == SOCK_PTP && sock->data.ptp.state == ADHOC_PTP_STATE_ESTABLISHED && sock->postofficeHandle != NULL) {
 			fillRelayPtpQueue(sock);
+			RelayPtpQueue &queue = relayPtpQueues[sock];
+			double now = time_now_d();
+			if (queue.lastStatusLogAt == 0.0 || now - queue.lastStatusLogAt >= 1.0) {
+				queue.lastStatusLogAt = now;
+				ERROR_LOG(Log::sceNet, "RelayDiag: PTP status id=%d lport=%u pport=%u peer=%s buf=%u queued=%zu blocks=%zu arrived=%llu read=%llu recvCalls=%llu readCalls=%llu statCalls=%llu sent=%llu sendCalls=%llu wouldBlocks=%llu reqLen=%d inGroup=%d", sock->data.ptp.id, sock->data.ptp.lport, sock->data.ptp.pport, mac2str(&sock->data.ptp.paddr).c_str(), (unsigned)sock->buffer_size, queue.bytes, queue.blocks.size(), (unsigned long long)queue.arrivedBytes, (unsigned long long)queue.readBytes, (unsigned long long)queue.recvCalls, (unsigned long long)queue.readCalls, (unsigned long long)queue.statCalls, (unsigned long long)queue.sentBytes, (unsigned long long)queue.sendCalls, (unsigned long long)queue.sendWouldBlocks, queue.lastRecvLen, offAdhocNetwork() ? 0 : 1);
+			}
 		}
 	}
 
@@ -1136,7 +1185,9 @@ void RelayTransport::PtpUpdateRecvStat(AdhocSocket *sock) {
 	int waiting = 0;
 	if (sock->postofficeHandle != NULL && sock->data.ptp.state != ADHOC_PTP_STATE_LISTEN) {
 		fillRelayPtpQueue(sock);
-		waiting = (int)relayPtpReadable(relayPtpQueues[sock]);
+		RelayPtpQueue &queue = relayPtpQueues[sock];
+		queue.statCalls++;
+		waiting = (int)relayPtpReadable(queue);
 	}
 	sock->data.ptp.rcv_sb_cc = std::max(0, waiting);
 }
