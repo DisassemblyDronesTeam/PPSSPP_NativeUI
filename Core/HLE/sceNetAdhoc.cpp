@@ -1820,6 +1820,7 @@ void __NetAdhocDoState(PointerWrap &p) {
 		if (!netAdhocInited && cur_netAdhocInited) {
 			// cleanup adhoc (the sockets are gone already)
 			transport.reset();
+			WaitForRelayConnectThreads();
 			if (aemuPostofficeEnetThread.joinable()) {
 				aemuPostofficeEnetPumping = false;
 				aemuPostofficeEnetThread.join();
@@ -3656,6 +3657,7 @@ int NetAdhoc_Term() {
 		deleteAllAdhocSockets();
 		nextAdhocSocketSlot = 0;
 		transport.reset();
+		WaitForRelayConnectThreads();
 
 		// Terminate Internet Library
 		//sceNetInetTerm();

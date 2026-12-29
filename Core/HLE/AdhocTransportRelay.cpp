@@ -19,8 +19,11 @@
 
 #include "ppsspp_config.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -52,13 +55,100 @@
 static void closeRelayBacklog(const AdhocSocket *listener);
 static void closeRelayPtpQueue(const AdhocSocket *sock);
 
+// A PTP connect runs on its own thread and can stay inside the postoffice library while the relay
+// waits for the listener to accept it. Closing the socket must not wait for that thread: the state
+// outlives the socket, and an abandoned connect closes whatever handle it gets instead of storing it.
+struct RelayConnectState {
+	std::mutex mutex;
+	std::atomic<bool> cancel{false};
+	void *handle = nullptr;
+	int result = 0;
+	bool done = false;
+	bool abandoned = false;
+	bool waited = false;
+};
+
+static std::map<const AdhocSocket *, std::shared_ptr<RelayConnectState>> relayConnects;
+static std::mutex relayConnectWorkerMutex;
+static std::condition_variable relayConnectWorkerCv;
+static int relayConnectWorkerCount = 0;
+
+static bool relayConnectAborted(void *arg) {
+	return static_cast<RelayConnectState *>(arg)->cancel.load();
+}
+
+static void relayConnectWorkerFinished() {
+	bool last;
+	{
+		std::lock_guard<std::mutex> lock(relayConnectWorkerMutex);
+		last = --relayConnectWorkerCount == 0;
+	}
+	if (last) {
+		relayConnectWorkerCv.notify_all();
+	}
+}
+
+void WaitForRelayConnectThreads() {
+	std::unique_lock<std::mutex> lock(relayConnectWorkerMutex);
+	if (relayConnectWorkerCount > 0) {
+		INFO_LOG(Log::sceNet, "Relay: waiting for %d PTP connect thread(s)", relayConnectWorkerCount);
+		relayConnectWorkerCv.wait(lock, [] { return relayConnectWorkerCount == 0; });
+	}
+}
+
+// Moves a completed connect's handle into the socket.
+static bool takeRelayConnectedHandle(AdhocSocket *sock) {
+	if (sock->postofficeHandle != NULL) {
+		return true;
+	}
+	auto it = relayConnects.find(sock);
+	if (it == relayConnects.end()) {
+		return false;
+	}
+	std::shared_ptr<RelayConnectState> state = it->second;
+	void *handle = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(state->mutex);
+		if (state->done && state->handle != NULL) {
+			handle = state->handle;
+			state->handle = nullptr;
+		}
+	}
+	if (handle == NULL) {
+		return false;
+	}
+	relayConnects.erase(it);
+	sock->postofficeHandle = handle;
+	sock->connectThreadDone = true;
+	sock->connectThreadResult = 0;
+	return true;
+}
+
+static void abandonRelayConnect(AdhocSocket *sock) {
+	auto it = relayConnects.find(sock);
+	if (it == relayConnects.end()) {
+		return;
+	}
+	std::shared_ptr<RelayConnectState> state = it->second;
+	relayConnects.erase(it);
+	void *handle = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(state->mutex);
+		state->abandoned = true;
+		state->cancel.store(true);
+		if (state->handle != NULL) {
+			handle = state->handle;
+			state->handle = nullptr;
+		}
+	}
+	if (handle != NULL) {
+		ptp_close(handle);
+	}
+}
+
 void RelayTransport::CloseHostSocket(AdhocSocket *sock) {
 	if (sock->type == SOCK_PTP) {
-		// sync
-		if (sock->connectThread != NULL) {
-			sock->connectThread->join();
-			delete sock->connectThread;
-		}
+		abandonRelayConnect(sock);
 		void *socket = sock->postofficeHandle;
 		if (socket != NULL) {
 			if (sock->data.ptp.state == ADHOC_PTP_STATE_LISTEN) {
@@ -477,10 +567,34 @@ struct RelayBacklog {
 
 static std::map<const AdhocSocket *, RelayBacklog> relayBacklogs;
 
+// Drops connections whose peer has gone while they wait in the backlog. A dead one would otherwise
+// fill the listener's only slot or be handed to the game as an established connection, which then
+// fails on its first receive.
+static void pruneRelayBacklog(RelayBacklog &backlog) {
+	for (auto it = backlog.pending.begin(); it != backlog.pending.end(); ) {
+		if (ptp_is_dead(it->handle)) {
+			INFO_LOG(Log::sceNet, "Relay: dropping closed pending connection %p", it->handle);
+			ptp_close(it->handle);
+			it = backlog.pending.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
 // Accepts what the relay has for a listener, while there's room in its backlog.
 static void fillRelayBacklog(int idx) {
 	AdhocSocket *listener = adhocSockets[idx];
+	if (listener == NULL || listener->type != SOCK_PTP || listener->data.ptp.state != ADHOC_PTP_STATE_LISTEN) {
+		return;
+	}
 	RelayBacklog &backlog = relayBacklogs[listener];
+	pruneRelayBacklog(backlog);
+	if (listener->postofficeHandle != NULL && ptp_listen_is_dead(listener->postofficeHandle)) {
+		INFO_LOG(Log::sceNet, "Relay: PTP listener on id %d died, recreating it", idx + 1);
+		ptp_listen_close(listener->postofficeHandle);
+		listener->postofficeHandle = NULL;
+	}
 	while ((int)backlog.pending.size() < backlog.size) {
 		void *ptp_listen_socket = ptp_listen_postoffice_recover(idx);
 		if (ptp_listen_socket == NULL) {
@@ -527,7 +641,7 @@ bool RelayTransport::PtpPeerClosed(AdhocSocket *sock) {
 static void fillRelayBacklogs() {
 	for (int i = 0; i < MAX_SOCKET; i++) {
 		AdhocSocket *sock = adhocSockets[i];
-		if (sock != NULL && sock->type == SOCK_PTP && sock->data.ptp.state == ADHOC_PTP_STATE_LISTEN && sock->postofficeHandle != NULL) {
+		if (sock != NULL && sock->type == SOCK_PTP && sock->data.ptp.state == ADHOC_PTP_STATE_LISTEN) {
 			fillRelayBacklog(i);
 		}
 	}
@@ -539,10 +653,18 @@ static bool relayConnectInFlight(bool markWaited = false) {
 	bool found = false;
 	for (int i = 0; i < MAX_SOCKET; i++) {
 		AdhocSocket *sock = adhocSockets[i];
-		if (sock != NULL && sock->type == SOCK_PTP && sock->connectThread != NULL && !sock->connectThreadDone && !sock->connectThreadWaited) {
+		if (sock == NULL || sock->type != SOCK_PTP) {
+			continue;
+		}
+		auto it = relayConnects.find(sock);
+		if (it == relayConnects.end()) {
+			continue;
+		}
+		std::lock_guard<std::mutex> lock(it->second->mutex);
+		if (!it->second->done && !it->second->waited) {
 			found = true;
 			if (markWaited) {
-				sock->connectThreadWaited = true;
+				it->second->waited = true;
 			}
 		}
 	}
@@ -586,7 +708,12 @@ void RelayTransport::Poll() {
 
 static int ptp_accept_postoffice(int idx, SceNetEtherAddr *saddr, uint16_t *sport) {
 	fillRelayBacklog(idx);
-	RelayBacklog &backlog = relayBacklogs[adhocSockets[idx]];
+	AdhocSocket *listener = adhocSockets[idx];
+	if (listener == NULL) {
+		return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
+	}
+	RelayBacklog &backlog = relayBacklogs[listener];
+	pruneRelayBacklog(backlog);
 	if (backlog.pending.empty()) {
 		return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
 	}
@@ -677,60 +804,90 @@ static int ptp_connect_postoffice(int idx, const char *caller) {
 	addr.addr = server_ip.in.sin_addr.s_addr;
 	addr.port = htons(AEMU_POSTOFFICE_PORT);
 
-	if (internal->postofficeHandle != NULL) {
+	if (takeRelayConnectedHandle(internal)) {
 		return 0;
 	}
 
-	if (internal->connectThreadDone) {
-		if (internal->connectThread != NULL) {
-			internal->connectThread->join();
-			delete internal->connectThread;
-			internal->connectThread = NULL;
+	auto existing = relayConnects.find(internal);
+	if (existing != relayConnects.end()) {
+		bool done;
+		{
+			std::lock_guard<std::mutex> lock(existing->second->mutex);
+			done = existing->second->done;
 		}
-
-		internal->connectThreadDone = false;
-		internal->connectThreadResult = 0;
-		internal->connectThreadWaited = false;
-
-		internal->connectThread = new std::thread([internal, addr, idx] {
-			int state;
-			SceNetEtherAddr fixed_daddr = internal->data.ptp.paddr;
-			fixGameMac(&fixed_daddr);
-			void *ptp_socket = ptp_connect_v4(&addr, (const char *)&internal->data.ptp.laddr, offset_port_simple(internal->data.ptp.lport), (const char *)&fixed_daddr, offset_port_simple(internal->data.ptp.pport), netAdhocUseUdp, true, NULL, NULL, &state);
-			if (ptp_socket == NULL) {
-				internal->connectThreadResult = SCE_NET_ADHOC_ERROR_CONNECTION_REFUSED;
-				ERROR_LOG(Log::sceNet, "%s: failed connecting to ptp socket, %d", __func__, state);
-				// do not count ptp connect failure as relay failure, since it could be the other client not accepting the connection
-				//handle_relay_connect_failure();
-				internal->connectThreadDone = true;
-				return;
-			}
-			// see above, ptp connect result is not used for checking if relay is working
-			//handle_relay_connect_success();
-			internal->postofficeHandle = ptp_socket;
-			internal->connectThreadResult = 0;
-			INFO_LOG(Log::sceNet, "%s: connected ptp socket with id %d %p", __func__, idx + 1, internal->postofficeHandle);
-			internal->connectThreadDone = true;
-			return;
-		});;
-
-		DEBUG_LOG(Log::sceNet, "%s: started connect thread on id %d", __func__, idx + 1);
-		return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
+		if (!done) {
+			DEBUG_LOG(Log::sceNet, "%s: id %d is connecting", __func__, idx + 1);
+			return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
+		}
+		// The previous attempt finished without a connection; a new one replaces it.
+		relayConnects.erase(existing);
 	}
 
-	DEBUG_LOG(Log::sceNet, "%s: id %d is connecting", __func__, idx + 1);
+	std::shared_ptr<RelayConnectState> state = std::make_shared<RelayConnectState>();
+	relayConnects[internal] = state;
+	{
+		std::lock_guard<std::mutex> lock(relayConnectWorkerMutex);
+		relayConnectWorkerCount++;
+	}
+
+	SceNetEtherAddr laddr = internal->data.ptp.laddr;
+	SceNetEtherAddr daddr = internal->data.ptp.paddr;
+	fixGameMac(&daddr);
+	int lport = offset_port_simple(internal->data.ptp.lport);
+	int dport = offset_port_simple(internal->data.ptp.pport);
+	std::thread connectThread([state, addr, laddr, daddr, lport, dport, idx, caller] {
+		int connect_state = 0;
+		void *ptp_socket = ptp_connect_v4(&addr, (const char *)&laddr, lport, (const char *)&daddr, dport, netAdhocUseUdp, true, relayConnectAborted, state.get(), &connect_state);
+		if (ptp_socket != NULL) {
+			bool abandoned = false;
+			{
+				std::lock_guard<std::mutex> lock(state->mutex);
+				if (state->abandoned) {
+					abandoned = true;
+				} else {
+					state->handle = ptp_socket;
+					state->result = 0;
+					state->done = true;
+				}
+			}
+			if (abandoned) {
+				INFO_LOG(Log::sceNet, "Relay: closing handle of abandoned ptp connect on id %d", idx + 1);
+				ptp_close(ptp_socket);
+			} else {
+				// ptp connect result is not used for checking if relay is working
+				INFO_LOG(Log::sceNet, "%s: connected ptp socket with id %d %p", caller, idx + 1, ptp_socket);
+			}
+		} else {
+			{
+				std::lock_guard<std::mutex> lock(state->mutex);
+				if (!state->abandoned) {
+					state->result = SCE_NET_ADHOC_ERROR_CONNECTION_REFUSED;
+					state->done = true;
+				}
+			}
+			// do not count ptp connect failure as relay failure, since it could be the other client not accepting the connection
+			ERROR_LOG(Log::sceNet, "%s: failed connecting to ptp socket, %d", caller, connect_state);
+		}
+		relayConnectWorkerFinished();
+	});
+	connectThread.detach();
+
+	DEBUG_LOG(Log::sceNet, "%s: started connect thread on id %d", __func__, idx + 1);
 	return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
 }
 
 bool RelayTransport::PtpConnectionUp(AdhocSocket *sock) {
-	return sock->postofficeHandle != NULL;
+	return takeRelayConnectedHandle(sock);
 }
 
 int RelayTransport::PtpConnect(int id, const sockaddr_in &sin, int *error) {
 	// A PSP refuses a connect to itself at once when nothing listens on the port (pspautotests
 	// net/adhoc/ptp), where the relay would take seconds to give up. NBA 2K13's joiner tries itself first.
-	const AdhocSocket *sock = adhocSockets[id - 1];
-	if (sock->postofficeHandle == NULL && isLocalMac(&sock->data.ptp.paddr) && !isPTPPortInUse(sock->data.ptp.pport, true)) {
+	AdhocSocket *sock = adhocSockets[id - 1];
+	if (takeRelayConnectedHandle(sock)) {
+		return 0;
+	}
+	if (isLocalMac(&sock->data.ptp.paddr) && !isPTPPortInUse(sock->data.ptp.pport, true)) {
 		*error = ECONNREFUSED;
 		return SOCKET_ERROR;
 	}
@@ -742,12 +899,20 @@ int RelayTransport::PtpConnect(int id, const sockaddr_in &sin, int *error) {
 }
 
 int RelayTransport::PtpConnectPoll(AdhocSocket *sock, int *error) {
-	if (sock->postofficeHandle != NULL) {
+	if (takeRelayConnectedHandle(sock)) {
 		// the handle is there, we're ready to go
 		*error = 0;
 		return 1;
 	}
-	if (sock->connectThreadDone && sock->connectThreadResult == SCE_NET_ADHOC_ERROR_CONNECTION_REFUSED) {
+	bool done = false;
+	int result = 0;
+	auto it = relayConnects.find(sock);
+	if (it != relayConnects.end()) {
+		std::lock_guard<std::mutex> lock(it->second->mutex);
+		done = it->second->done;
+		result = it->second->result;
+	}
+	if (done && result == SCE_NET_ADHOC_ERROR_CONNECTION_REFUSED) {
 		*error = ECONNREFUSED;
 	} else {
 		*error = EAGAIN;
@@ -980,11 +1145,7 @@ int RelayTransport::PtpAccept(int id, SceNetEtherAddr *addr, uint16_t *port, int
 static int ptp_close_postoffice(int idx) {
 	AdhocSocket *internal = adhocSockets[idx];
 
-	// sync
-	if (internal->connectThread != NULL) {
-		internal->connectThread->join();
-		delete internal->connectThread;
-	}
+	abandonRelayConnect(internal);
 
 	void *socket = internal->postofficeHandle;
 	if (socket != NULL) {

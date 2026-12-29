@@ -160,6 +160,8 @@ int WaitBlockingAdhocSocket(u64 threadSocketId, int type, int pspSocketId, void*
 int AcceptPtpSocket(int ptpId, int newsocket, sockaddr_in& peeraddr, SceNetEtherAddr* addr, u16_le* port);
 int RecreatePtpSocket(int ptpId);
 int NetAdhocPtp_Connect(int id, int timeout, int flag, bool allowForcedConnect = true);
+// Waits for relay PTP connect threads that outlived their sockets, before the postoffice library is shut down.
+void WaitForRelayConnectThreads();
 
 // In AdhocTransportRelay.cpp and AdhocTransportP2P.cpp.
 class RelayTransport : public AdhocTransport {
