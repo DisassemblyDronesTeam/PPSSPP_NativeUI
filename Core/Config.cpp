@@ -342,6 +342,14 @@ static void OnButtonPreferenceChanged() {
 	KeyMap::UpdateNativeMenuKeys();
 }
 
+static bool DefaultLLEMsgDialog() {
+	return g_Config.bLLEUtilityDialogs;
+}
+
+static bool DefaultLLEOsk() {
+	return g_Config.bLLEUtilityDialogs;
+}
+
 static constexpr ConfigSetting generalSettings[] = {
 	ConfigSetting("FirstRun", SETTING(g_Config, bFirstRun), true, CfgFlag::DEFAULT),
 	ConfigSetting("RunCount", SETTING(g_Config, iRunCount), 0, CfgFlag::DEFAULT),
@@ -395,6 +403,24 @@ static constexpr ConfigSetting generalSettings[] = {
 	ConfigSetting("ForceEnableHLEFlags", SETTING(g_Config, iForceEnableHLE), 0, CfgFlag::PER_GAME | CfgFlag::REPORT),
 	ConfigSetting("LLEUtilityDialogs", SETTING(g_Config, bLLEUtilityDialogs), false, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::DEVELOPER, "Use the firmware's utility dialogs (experimental, partial)"),
+	ConfigSetting("LLENetconf", SETTING(g_Config, bLLENetconf), true, CfgFlag::PER_GAME | CfgFlag::REPORT)
+		.Label(I18NCat::SYSTEM, "Firmware Netconf dialog"),
+	ConfigSetting("LLESavedata", SETTING(g_Config, bLLESavedata), true, CfgFlag::PER_GAME | CfgFlag::REPORT)
+		.Label(I18NCat::SYSTEM, "Firmware Savedata dialog"),
+	ConfigSetting("LLESavedataErr", SETTING(g_Config, bLLESavedataErr), true, CfgFlag::PER_GAME | CfgFlag::REPORT)
+		.Label(I18NCat::SYSTEM, "Firmware Savedata error dialog"),
+	ConfigSetting("LLEGameSharing", SETTING(g_Config, bLLEGameSharing), true, CfgFlag::PER_GAME | CfgFlag::REPORT)
+		.Label(I18NCat::SYSTEM, "Firmware Game Sharing dialog"),
+	ConfigSetting("LLEMsgDialog", SETTING(g_Config, bLLEMsgDialog), &DefaultLLEMsgDialog, CfgFlag::PER_GAME | CfgFlag::REPORT)
+		.Label(I18NCat::SYSTEM, "Firmware message dialog"),
+	ConfigSetting("LLEOsk", SETTING(g_Config, bLLEOsk), &DefaultLLEOsk, CfgFlag::PER_GAME | CfgFlag::REPORT)
+		.Label(I18NCat::SYSTEM, "Firmware on-screen keyboard"),
+	ConfigSetting("LLEImpose", SETTING(g_Config, bLLEImpose), true, CfgFlag::PER_GAME | CfgFlag::REPORT)
+		.Label(I18NCat::SYSTEM, "Firmware impose library"),
+	ConfigSetting("EmulatePsnConnection", SETTING(g_Config, bEmulatePsnConnection), false, CfgFlag::DEFAULT)
+		.Label(I18NCat::SYSTEM, "Emulate PSN connection"),
+	ConfigSetting("SmoothGameLaunch", SETTING(g_Config, bSmoothGameLaunch), false, CfgFlag::DEFAULT)
+		.Label(I18NCat::SYSTEM, "Smooth game launch from XMB"),
 
 	ConfigSetting("ScreenshotMode", SETTING(g_Config, iScreenshotMode), 0, CfgFlag::DEFAULT)
 		.Label(I18NCat::SYSTEM, "Screenshot mode").Choices(screenshotModeNames),

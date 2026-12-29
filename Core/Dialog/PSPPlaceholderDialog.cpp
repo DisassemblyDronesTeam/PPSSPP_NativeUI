@@ -31,7 +31,8 @@ int PSPPlaceholderDialog::Init(u32 paramAddr) {
 	if (ReadStatus() != SCE_UTILITY_STATUS_NONE) {
 		return SCE_ERROR_UTILITY_INVALID_STATUS;
 	}
-	// The request sizes a PSP accepts for GameSharing.
+	// The request sizes a PSP accepts for GameSharing. SavedataErr's request size isn't known, so
+	// it only gets the common checks below.
 	const int check = DialogType() == UtilityDialogType::GAMESHARING ? CheckRequest(paramAddr, { 0x50, 0x54, 0x64 }) : 0;
 	if (check < 0) {
 		return check;

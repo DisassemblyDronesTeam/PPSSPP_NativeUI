@@ -20,6 +20,7 @@
 #include <mutex>
 #include <deque>
 #include <map>
+#include <string>
 #include "Core/HLE/sceRtc.h"
 #include "Common/Net/HTTPClient.h"
 #include "Common/Net/Resolve.h"
@@ -438,6 +439,12 @@ void __NpInit();
 
 int NpGetNpId(SceNpId* npid);
 bool NpAuthProcessEvents();
+
+// Fake PSN identity used when EmulatePsnConnection is on and the registry reports signed in.
+std::string NpEmulatedOnlineId();
+std::string NpEmulatedAccountId();
+std::string NpEmulatedLoginId();
+std::string NpEmulatedPassword();
 
 int sceNpAuthGetMemoryStat(u32 memStatAddr);
 int sceNpAuthCreateStartRequest(u32 paramAddr);

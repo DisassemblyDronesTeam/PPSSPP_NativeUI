@@ -20,9 +20,9 @@
 #include "Core/Dialog/PSPDialog.h"
 #include "Core/MemMap.h"
 
-// Stands in for a utility dialog we don't implement (currently GameSharing). It goes through the
-// real lifecycle - INIT, RUNNING, FINISHED, SHUTDOWN, NONE - and on the first frame reports that
-// the user backed out, so a game takes its "cancelled" path instead of waiting forever.
+// Stands in for a utility dialog we don't implement (GameSharing and SavedataErr). It goes through
+// the real lifecycle - INIT, RUNNING, FINISHED, SHUTDOWN, NONE - and on the first frame reports
+// that the user backed out, so a game takes its "cancelled" path instead of waiting forever.
 class PSPPlaceholderDialog : public PSPDialog {
 public:
 	PSPPlaceholderDialog(UtilityDialogType type);

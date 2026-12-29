@@ -34,6 +34,7 @@
 #include "UI/ImDebugger/ImCommand.h"
 
 struct AxisInput;
+struct BootRequest;
 struct DisplayLayoutConfig;
 
 class AsyncImageFileView;
@@ -97,6 +98,7 @@ private:
 	void OpenChat(bool focus);
 
 	void HandleFlip();
+	void StartBootRequest(const BootRequest &request);
 	void ProcessGameBoot(const Path &filename);
 	bool bootAllowStorage(const Path &filename);
 	void bootComplete();
@@ -187,6 +189,12 @@ private:
 #endif
 	bool autoLoadFailed_ = false;  // to prevent repeat reloads
 	bool readyToFinishBoot_ = false;
+	// Smooth launch from the XMB: fade out its frame, keep the screen black while booting, then fade in.
+	std::unique_ptr<BootRequest> deferredBoot_;
+	bool smoothLaunch_ = false;
+	bool smoothFadeIn_ = false;
+	double smoothFadeStart_ = 0.0;
+	double smoothFadeOutStart_ = 0.0;
 	bool skipBufferEffects_ = false;  // cached state, fetched once per frame.
 	// The game goes to a secondary output (OutputRole::Game) instead of the backbuffer. Per frame too.
 	bool gameOnOutput_ = false;

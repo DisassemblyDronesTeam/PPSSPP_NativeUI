@@ -1041,7 +1041,38 @@ static bool UtilityFirmwareNid(u32 nid) {
 	case 0xEFC6F80F:  // sceUtilityGameSharingShutdownStart
 	case 0x7853182D:  // sceUtilityGameSharingUpdate
 	case 0x946963F3:  // sceUtilityGameSharingGetStatus
+	case 0x67AF3428:  // sceUtilityMsgDialogShutdownStart
+	case 0x2AD8E239:  // sceUtilityMsgDialogInitStart
+	case 0x95FC253B:  // sceUtilityMsgDialogUpdate
+	case 0x9A1C91D7:  // sceUtilityMsgDialogGetStatus
+	case 0x4928BD96:  // sceUtilityMsgDialogAbort
+	case 0x3DFAEBA9:  // sceUtilityOskShutdownStart
+	case 0xF6269B82:  // sceUtilityOskInitStart
+	case 0x4B85C861:  // sceUtilityOskUpdate
+	case 0xF3F76017:  // sceUtilityOskGetStatus
 		return true;
+	default:
+		return false;
+	}
+}
+
+// Whether this sceUtility function should go to the firmware (when utility.prx is loaded) for the
+// current settings. Each feature has its own toggle; MsgDialog and OSK default to the legacy
+// LLEUtilityDialogs value.
+static bool UtilityFirmwareNidEnabled(u32 nid) {
+	switch (nid) {
+	case 0x4DB1E739: case 0xF88155F6: case 0x91E70E35: case 0x6332AA39:  // Netconf
+		return g_Config.bLLENetconf;
+	case 0x50C4CD57: case 0x9790B33C: case 0xD4B95FFB: case 0x8874DBE0:  // Savedata
+		return g_Config.bLLESavedata;
+	case 0x2995D020: case 0xB62A4061: case 0xED0FAD38: case 0x88BC7406:  // SavedataErr
+		return g_Config.bLLESavedataErr;
+	case 0xC492F751: case 0xEFC6F80F: case 0x7853182D: case 0x946963F3:  // GameSharing
+		return g_Config.bLLEGameSharing;
+	case 0x67AF3428: case 0x2AD8E239: case 0x95FC253B: case 0x9A1C91D7: case 0x4928BD96:  // MsgDialog
+		return g_Config.bLLEMsgDialog;
+	case 0x3DFAEBA9: case 0xF6269B82: case 0x4B85C861: case 0xF3F76017:  // OSK
+		return g_Config.bLLEOsk;
 	default:
 		return false;
 	}
@@ -1069,7 +1100,7 @@ static bool LoadedModulesExportUtilityFirmware() {
 
 static bool ModuleImportsUtilityFirmware(const PSPModule *module) {
 	for (const FuncSymbolImport &func : module->importedFuncs) {
-		if (!strncmp(func.moduleName, "sceUtility", KERNELOBJECT_MAX_NAME_LENGTH) && UtilityFirmwareNid(func.nid)) {
+		if (!strncmp(func.moduleName, "sceUtility", KERNELOBJECT_MAX_NAME_LENGTH) && UtilityFirmwareNidEnabled(func.nid)) {
 			return true;
 		}
 	}
@@ -1113,25 +1144,16 @@ static bool LoadedModulesExportImposeNid(std::string_view libraryName, u32 nid) 
 }
 
 static bool FuncIsLLEOverride(std::string_view module, u32 nid) {
-	if (g_lleImposeFirmwareActive && (module == "sceImpose" || module == "sceImpose_driver") && LoadedModulesExportImposeNid(module, nid)) {
+	if (g_lleImposeFirmwareActive && g_Config.bLLEImpose && (module == "sceImpose" || module == "sceImpose_driver") && LoadedModulesExportImposeNid(module, nid)) {
 		return true;
 	}
 	if (module != "sceUtility") {
 		return false;
 	}
-	if (g_lleUtilityFirmwareActive && UtilityFirmwareNid(nid)) {
+	if (g_lleUtilityFirmwareActive && UtilityFirmwareNidEnabled(nid)) {
 		return true;
 	}
-	if (!g_Config.bLLEUtilityDialogs || !g_lleUtilityFirmwareActive) {
-		return false;
-	}
-	switch (nid) {
-	case 0x67AF3428: case 0x2AD8E239: case 0x95FC253B: case 0x9A1C91D7: case 0x4928BD96:  // MsgDialog
-	case 0x3DFAEBA9: case 0xF6269B82: case 0x4B85C861: case 0xF3F76017:  // Osk
-		return true;
-	default:
-		return false;
-	}
+	return false;
 }
 
 static bool FuncImportIsHLE(std::string_view module, u32 nid) {
@@ -1680,7 +1702,7 @@ static bool ShouldLoadVshOnlyModuleReal(std::string_view modname) {
 		return false;
 	if (g_runningVSH)
 		return true;
-	return g_lleUtilityFirmwareActive && equalsNoCase(modname, "sceNetAdhocDownload_Library");
+	return g_lleUtilityFirmwareActive && g_Config.bLLEGameSharing && equalsNoCase(modname, "sceNetAdhocDownload_Library");
 }
 
 static bool ShouldHLEModuleForLoad(std::string_view modname, bool *wasDisabledManually = nullptr) {
@@ -1932,6 +1954,10 @@ static void LoadVshKernelModules() {
 		}
 		const bool isUtility = equals(resolved, "flash0:/kd/utility.prx");
 		const bool isImpose = equals(path, "flash0:/kd/impose_01g.prx");
+		if (isImpose && !g_Config.bLLEImpose) {
+			INFO_LOG(Log::sceModule, "LLE impose: disabled by setting, leaving %s to HLE", resolved.c_str());
+			continue;
+		}
 		const bool wasUtilityActive = g_lleUtilityFirmwareActive;
 		const bool wasImposeActive = g_lleImposeFirmwareActive;
 		if (isUtility) {
@@ -3157,7 +3183,7 @@ static bool __KernelLoadExecFromPtr(MIPSState * mips, const u8 *data, size_t siz
 		}
 	}
 
-	if (!g_runningVSH) {
+	if (!g_runningVSH && g_Config.bLLEImpose) {
 		const std::string imposePath = ResolveVshModelModule("flash0:/kd/impose_01g.prx");
 		if (pspFileSystem.GetFileInfo(imposePath).exists) {
 			g_lleImposeFirmwareActive = true;

@@ -9,6 +9,7 @@
 #include "Core/HLE/ErrorCodes.h"
 #include "Core/HLE/sceUtility.h"
 #include "Core/HLE/sceNet.h"
+#include "Core/HLE/sceNp.h"
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeMap.h"
 #include "Common/StringUtils.h"
@@ -145,9 +146,17 @@ struct MergedCategory {
 	std::deque<std::string> strStorage;
 };
 static std::map<std::string, MergedCategory> g_mergedCache;
+static bool g_emulatedPsnCacheState = false;
 
 static void InvalidateMergedCache() {
 	g_mergedCache.clear();
+}
+
+static void RefreshEmulatedPsnCache() {
+	if (g_emulatedPsnCacheState != g_Config.bEmulatePsnConnection) {
+		g_emulatedPsnCacheState = g_Config.bEmulatePsnConnection;
+		InvalidateMergedCache();
+	}
 }
 
 // TODO: /DATA/FONT/PROPERTY could just be generated from our fontRegistry in sceFont.cpp.
@@ -1077,6 +1086,7 @@ void __RegInit() {
 	g_handleGen = 1337;
 	g_openCategories.clear();
 	g_overlay.clear();
+	g_emulatedPsnCacheState = g_Config.bEmulatePsnConnection;
 	InvalidateMergedCache();
 }
 
@@ -1084,6 +1094,7 @@ void __RegShutdown() {
 	g_openCategories.clear();
 	g_openRegistryCount = 0;
 	g_overlay.clear();
+	g_emulatedPsnCacheState = g_Config.bEmulatePsnConnection;
 	InvalidateMergedCache();
 }
 
@@ -1179,11 +1190,122 @@ static void ApplyConfigValues(MergedCategory &merged) {
 	}
 }
 
+static KeyValue *FindMergedKey(MergedCategory &merged, const char *name) {
+	for (KeyValue &kv : merged.keyvals) {
+		if (equals(kv.name, name)) {
+			return &kv;
+		}
+	}
+	return nullptr;
+}
+
+static void SetEmulatedInt(MergedCategory &merged, const char *name, int value) {
+	KeyValue *kv = FindMergedKey(merged, name);
+	if (kv && kv->type == ValueType::INT) {
+		kv->intValue = value;
+	}
+}
+
+static void SetEmulatedIntAtLeast(MergedCategory &merged, const char *name, int value) {
+	KeyValue *kv = FindMergedKey(merged, name);
+	if (kv && kv->type == ValueType::INT && kv->intValue < value) {
+		kv->intValue = value;
+	}
+}
+
+static void SetEmulatedString(MergedCategory &merged, const char *name, const std::string &value) {
+	KeyValue *kv = FindMergedKey(merged, name);
+	if (!kv || kv->type != ValueType::STR) {
+		return;
+	}
+	const int len = (int)value.size() + 1;
+	if (kv->strValue && kv->intValue == len && memcmp(kv->strValue, value.c_str(), len) == 0) {
+		return;
+	}
+	merged.strStorage.push_back(value);
+	kv->strValue = merged.strStorage.back().c_str();
+	kv->intValue = len;
+}
+
+static void SetEmulatedBin(MergedCategory &merged, const char *name, const std::string &value) {
+	KeyValue *kv = FindMergedKey(merged, name);
+	if (!kv || kv->type != ValueType::BIN || (int)value.size() != kv->intValue) {
+		return;
+	}
+	if (kv->strValue && memcmp(kv->strValue, value.data(), value.size()) == 0) {
+		return;
+	}
+	merged.strStorage.push_back(value);
+	kv->strValue = merged.strStorage.back().data();
+}
+
+static void ApplyEmulatedPsnValues(const std::string &path, MergedCategory &merged) {
+	if (!g_Config.bEmulatePsnConnection) {
+		return;
+	}
+
+	auto overlay = g_overlay.find(path);
+	auto overridden = [&](const char *name) {
+		if (overlay == g_overlay.end()) {
+			return false;
+		}
+		for (const auto &entry : overlay->second) {
+			if (equals(entry.first, name)) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	if (path == "DATA/COUNT") {
+		if (!overridden("boot_count")) {
+			SetEmulatedIntAtLeast(merged, "boot_count", 1);
+		}
+		if (!overridden("wifi_connect_count")) {
+			SetEmulatedIntAtLeast(merged, "wifi_connect_count", 1);
+		}
+		if (!overridden("psn_access_count")) {
+			SetEmulatedIntAtLeast(merged, "psn_access_count", 1);
+		}
+	} else if (path == "CONFIG/PREMO") {
+		if (!overridden("setting_internet")) {
+			SetEmulatedInt(merged, "setting_internet", 1);
+		}
+		if (!overridden("flags")) {
+			SetEmulatedInt(merged, "flags", 1);
+		}
+		if (!overridden("account_id")) {
+			SetEmulatedBin(merged, "account_id", NpEmulatedAccountId());
+		}
+		if (!overridden("login_id")) {
+			SetEmulatedString(merged, "login_id", NpEmulatedLoginId());
+		}
+		if (!overridden("password")) {
+			SetEmulatedString(merged, "password", NpEmulatedPassword());
+		}
+	} else if (path == "CONFIG/NP") {
+		if (!overridden("account_id")) {
+			SetEmulatedBin(merged, "account_id", NpEmulatedAccountId());
+		}
+		if (!overridden("login_id")) {
+			SetEmulatedString(merged, "login_id", NpEmulatedLoginId());
+		}
+		if (!overridden("password")) {
+			SetEmulatedString(merged, "password", NpEmulatedPassword());
+		}
+		if (!overridden("auto_sign_in_enable")) {
+			SetEmulatedInt(merged, "auto_sign_in_enable", 1);
+		}
+	}
+}
+
 // Merges the static dump entries for path with the overlay entries written by the guest.
 static const MergedCategory &GetMergedCategory(const std::string &path) {
+	RefreshEmulatedPsnCache();
 	auto cached = g_mergedCache.find(path);
 	if (cached != g_mergedCache.end()) {
 		ApplyConfigValues(cached->second);
+		ApplyEmulatedPsnValues(path, cached->second);
 		return cached->second;
 	}
 
@@ -1225,6 +1347,7 @@ static const MergedCategory &GetMergedCategory(const std::string &path) {
 	}
 
 	ApplyConfigValues(merged);
+	ApplyEmulatedPsnValues(path, merged);
 	return merged;
 }
 

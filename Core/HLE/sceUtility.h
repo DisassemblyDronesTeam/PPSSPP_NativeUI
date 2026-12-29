@@ -118,6 +118,7 @@ enum class UtilityDialogType {
 	GAMEDATAINSTALL,
 	NPSIGNIN,
 	HTMLVIEWER,
+	SAVEDATAERR,
 };
 
 void __UtilityInit();

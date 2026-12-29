@@ -361,6 +361,7 @@ static PSPScreenshotDialog *screenshotDialog;
 static PSPGamedataInstallDialog *gamedataInstallDialog;
 static PSPNpSigninDialog *npSigninDialog;
 static PSPPlaceholderDialog *gameSharingDialog;
+static PSPPlaceholderDialog *savedataErrDialog;
 // Not one of the dialogs above: it has its own state on a PSP, and doesn't count as the current dialog.
 static PSPHtmlViewerDialog *htmlViewerDialog;
 
@@ -439,6 +440,8 @@ static PSPDialog *CurrentDialog(UtilityDialogType type) {
 		return npSigninDialog;
 	case UtilityDialogType::HTMLVIEWER:
 		return htmlViewerDialog;
+	case UtilityDialogType::SAVEDATAERR:
+		return savedataErrDialog;
 	}
 	return nullptr;
 }
@@ -561,6 +564,7 @@ void __UtilityInit() {
 	gamedataInstallDialog = new PSPGamedataInstallDialog(UtilityDialogType::GAMEDATAINSTALL);
 	npSigninDialog = new PSPNpSigninDialog(UtilityDialogType::NPSIGNIN);
 	gameSharingDialog = new PSPPlaceholderDialog(UtilityDialogType::GAMESHARING);
+	savedataErrDialog = new PSPPlaceholderDialog(UtilityDialogType::SAVEDATAERR);
 	htmlViewerDialog = new PSPHtmlViewerDialog(UtilityDialogType::HTMLVIEWER);
 
 	currentDialogType = UtilityDialogType::NONE;
@@ -574,7 +578,7 @@ void __UtilityInit() {
 }
 
 void __UtilityDoState(PointerWrap &p) {
-	auto s = p.Section("sceUtility", 1, 9);
+	auto s = p.Section("sceUtility", 1, 10);
 	if (!s) {
 		return;
 	}
@@ -659,6 +663,11 @@ void __UtilityDoState(PointerWrap &p) {
 	} else if (p.mode == PointerWrap::MODE_READ) {
 		htmlViewerDialog->ResetState();
 	}
+	if (s >= 10) {
+		savedataErrDialog->DoState(p);
+	} else if (p.mode == PointerWrap::MODE_READ) {
+		savedataErrDialog->ResetState();
+	}
 
 	if (!hasAccessThread && accessThread) {
 		accessThread->Forget();
@@ -683,6 +692,7 @@ void __UtilityShutdown() {
 	gamedataInstallDialog->Shutdown(true);
 	npSigninDialog->Shutdown(true);
 	gameSharingDialog->Shutdown(true);
+	savedataErrDialog->Shutdown(true);
 	htmlViewerDialog->Shutdown(true);
 
 	if (accessThread) {
@@ -704,6 +714,7 @@ void __UtilityShutdown() {
 	delete gamedataInstallDialog;
 	delete npSigninDialog;
 	delete gameSharingDialog;
+	delete savedataErrDialog;
 	delete htmlViewerDialog;
 }
 
@@ -1805,6 +1816,43 @@ static int sceUtilityGameSharingGetStatus() {
 	return hleLogVerbose(Log::sceUtility, status, "status: %s", UtilityDialogStatusToString(status));
 }
 
+// Savedata error dialog: HLE placeholder so games that call it (when the firmware's utility.prx is
+// disabled or missing) still see the normal lifecycle and get a cancelled result.
+static int sceUtilitySavedataErrShutdownStart() {
+	if (currentDialogType != UtilityDialogType::SAVEDATAERR) {
+		return hleLogDebug(Log::sceUtility, SCE_ERROR_UTILITY_WRONG_TYPE, "wrong dialog type");
+	}
+
+	DeactivateDialog();
+	return hleLogDebug(Log::sceUtility, savedataErrDialog->Shutdown());
+}
+
+static int sceUtilitySavedataErrInitStart(u32 paramsPtr) {
+	return hleLogWarning(Log::sceUtility, UtilityInitStart(UtilityDialogType::SAVEDATAERR, savedataErrDialog, paramsPtr), "not implemented, will report cancelled");
+}
+
+static int sceUtilitySavedataErrUpdate(int animSpeed) {
+	if (currentDialogType != UtilityDialogType::SAVEDATAERR) {
+		return hleLogDebug(Log::sceUtility, SCE_ERROR_UTILITY_WRONG_TYPE, "wrong dialog type");
+	}
+
+	return hleLogDebug(Log::sceUtility, savedataErrDialog->Update(animSpeed));
+}
+
+static int sceUtilitySavedataErrGetStatus() {
+	if (currentDialogType != UtilityDialogType::SAVEDATAERR) {
+		return hleLogDebug(Log::sceUtility, SCE_ERROR_UTILITY_WRONG_TYPE, "wrong dialog type");
+	}
+
+	const PSPDialog::DialogStatus status = savedataErrDialog->GetStatus();
+	CleanupDialogThreads();
+	if (oldStatus != status) {
+		oldStatus = status;
+		return hleLogDebug(Log::sceUtility, status, "status changed: %s", UtilityDialogStatusToString(status));
+	}
+	return hleLogVerbose(Log::sceUtility, status, "status: %s", UtilityDialogStatusToString(status));
+}
+
 // The HtmlViewer keeps its own state on a PSP: other dialogs don't make it busy or change its type,
 // and until one has been started its calls return WRONG_TYPE (utility/dialog/htmlviewer).
 static int sceUtilityHtmlViewerInitStart(u32 paramsPtr) {
@@ -1913,10 +1961,10 @@ const HLEFunction sceUtility[] = {
 	{0X7853182D, &WrapI_I<sceUtilityGameSharingUpdate>,            "sceUtilityGameSharingUpdate",            'i', "i"  },
 	{0X946963F3, &WrapI_V<sceUtilityGameSharingGetStatus>,         "sceUtilityGameSharingGetStatus",         'i', ""   },
 
-	{0X2995D020, nullptr,                                          "sceUtilitySavedataErrInitStart",         '?', ""   },
-	{0XB62A4061, nullptr,                                          "sceUtilitySavedataErrShutdownStart",     '?', ""   },
-	{0XED0FAD38, nullptr,                                          "sceUtilitySavedataErrUpdate",            '?', ""   },
-	{0X88BC7406, nullptr,                                          "sceUtilitySavedataErrGetStatus",         '?', ""   },
+	{0X2995D020, &WrapI_U<sceUtilitySavedataErrInitStart>,         "sceUtilitySavedataErrInitStart",         'i', "x"  },
+	{0XB62A4061, &WrapI_V<sceUtilitySavedataErrShutdownStart>,     "sceUtilitySavedataErrShutdownStart",     'i', ""   },
+	{0XED0FAD38, &WrapI_I<sceUtilitySavedataErrUpdate>,            "sceUtilitySavedataErrUpdate",            'i', "i"  },
+	{0X88BC7406, &WrapI_V<sceUtilitySavedataErrGetStatus>,         "sceUtilitySavedataErrGetStatus",         'i', ""   },
 
 	{0XBDA7D894, &WrapI_V<sceUtilityHtmlViewerGetStatus>,          "sceUtilityHtmlViewerGetStatus",          'i', ""   },
 	{0XCDC3AA41, &WrapI_U<sceUtilityHtmlViewerInitStart>,          "sceUtilityHtmlViewerInitStart",          'i', "x"  },

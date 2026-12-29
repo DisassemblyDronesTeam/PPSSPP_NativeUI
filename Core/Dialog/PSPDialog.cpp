@@ -52,6 +52,7 @@ const char *UtilityDialogTypeToString(UtilityDialogType type) {
 	case UtilityDialogType::GAMEDATAINSTALL: return "GAMEDATAINSTALL";
 	case UtilityDialogType::NPSIGNIN: return "NPSIGNIN";
 	case UtilityDialogType::HTMLVIEWER: return "HTMLVIEWER";
+	case UtilityDialogType::SAVEDATAERR: return "SAVEDATAERR";
 	default: return "(unknown)";
 	}
 }

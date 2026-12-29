@@ -21,7 +21,9 @@
 #include "Core/HLE/FunctionWrappers.h"
 #include "Core/HLE/HLE.h"
 #include "Core/Core.h"
+#include "Common/Crypto/sha1.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -196,6 +198,68 @@ static u32 sceNetStrcat(u32 dst, u32 src) {
 	return hleLogDebug(Log::sceNet, dst);
 }
 
+static int sceNetAtoi(const char *str) {
+	if (!str) {
+		return hleLogError(Log::sceNet, 0, "invalid string");
+	}
+	return hleLogDebug(Log::sceNet, atoi(str));
+}
+
+// HMAC-SHA1 helper imported by np_service.prx. The argument order follows the usual
+// (key, keylen, input, inputlen, output) form.
+static int sceNetHmacSha1(u32 keyAddr, int keyLen, u32 inAddr, int inLen, u32 outAddr) {
+	if (keyLen < 0 || inLen < 0 || !Memory::IsValidRange(outAddr, 20)) {
+		return hleLogError(Log::sceNet, -1, "invalid arg");
+	}
+	if (keyLen > 0 && !Memory::IsValidRange(keyAddr, (u32)keyLen)) {
+		return hleLogError(Log::sceNet, -1, "invalid key");
+	}
+	if (inLen > 0 && !Memory::IsValidRange(inAddr, (u32)inLen)) {
+		return hleLogError(Log::sceNet, -1, "invalid input");
+	}
+
+	unsigned char dummy = 0;
+	unsigned char *key = keyLen > 0 ? const_cast<unsigned char *>(Memory::GetPointerUnchecked(keyAddr)) : &dummy;
+	unsigned char *input = inLen > 0 ? const_cast<unsigned char *>(Memory::GetPointerUnchecked(inAddr)) : &dummy;
+	unsigned char digest[20]{};
+	sha1_hmac(key, keyLen, input, inLen, digest);
+	memcpy(Memory::GetPointerWriteUnchecked(outAddr), digest, sizeof(digest));
+	return hleLogDebug(Log::sceNet, 0);
+}
+
+// The PSP EABI passes variadic arguments as a contiguous word array behind the va_list
+// pointer. HLEFormatPrintf already implements the formatting, so map those words onto the
+// same register/stack slots it expects.
+static int sceNetVsprintf(u32 dst, u32 fmt, u32 vaListAddr) {
+	if (!Memory::IsValidNullTerminatedString(fmt)) {
+		return hleLogError(Log::sceNet, -1, "invalid format");
+	}
+
+	MIPSState args{};
+	for (int i = 0; i < 8; i++) {
+		const u32 wordAddr = vaListAddr + (u32)i * 4;
+		const u32 word = Memory::IsValidRange(wordAddr, 4) ? Memory::ReadUnchecked_U32(wordAddr) : 0;
+		if (i < 4) {
+			args.r[MIPS_REG_A0 + i] = word;
+		} else {
+			args.r[MIPS_REG_T0 + (i - 4)] = word;
+		}
+	}
+	// Arguments 8 and beyond are read from sp + (index - 8) * 4.
+	args.r[MIPS_REG_SP] = vaListAddr + 32;
+
+	std::string result;
+	if (!HLEFormatPrintf(&args, fmt, 0, &result)) {
+		return hleLogError(Log::sceNet, -1, "invalid format or arguments");
+	}
+	const size_t size = result.size() + 1;
+	if (size > Memory::MaxSizeAtAddress(dst)) {
+		return hleLogError(Log::sceNet, -1, "invalid output buffer");
+	}
+	memcpy(Memory::GetPointerWriteUnchecked(dst), result.c_str(), size);
+	return hleLogDebug(Log::sceNet, (int)result.size());
+}
+
 
 const HLEFunction sceNet_lib[] = {
 	{0X1858883D, nullptr,                        "sceNetRand",                  'i', ""       },
@@ -216,6 +280,10 @@ const HLEFunction sceNet_lib[] = {
 	{0XB9085A96, &WrapI_CCU<sceNetStrncasecmp>, "sceNetStrncasecmp",           'i', "ssx"    },
 	{0XC13C9307, &WrapI_I<sceNetToupper>,       "sceNetToupper",               'i', "i"      },
 	{0XF48963C6, &WrapU_UI<sceNetStrrchr>,      "sceNetStrrchr",               'x', "xi"     },
+	// Appended at the end: savestates store the syscall opcode, which encodes the table index.
+	{0X1FB2FDDD, &WrapI_C<sceNetAtoi>,          "sceNetAtoi",                  'i', "s"      },
+	{0X384EFE14, &WrapI_UIUIU<sceNetHmacSha1>,  "sceNetHmacSha1",              'i', "xixix"  },
+	{0X8687B5AB, &WrapI_UUU<sceNetVsprintf>,    "sceNetVsprintf",              'i', "xxx"    },
 };
 
 

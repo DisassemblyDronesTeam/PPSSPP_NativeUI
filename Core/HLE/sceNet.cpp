@@ -1204,12 +1204,16 @@ static u32 sceNetGetLocalEtherAddr(u32 addrAddr) {
 	return sceWlanGetEtherAddr(addrAddr);
 }
 
+bool NetWlanEnabled() {
+	return g_Config.bEnableWlan || g_Config.bEmulatePsnConnection;
+}
+
 static u32 sceWlanDevIsPowerOn() {
-	return hleLogVerbose(Log::sceNet, g_Config.bEnableWlan ? 1 : 0);
+	return hleLogVerbose(Log::sceNet, NetWlanEnabled() ? 1 : 0);
 }
 
 static u32 sceWlanGetSwitchState() {
-	return hleLogVerbose(Log::sceNet, g_Config.bEnableWlan ? 1 : 0);
+	return hleLogVerbose(Log::sceNet, NetWlanEnabled() ? 1 : 0);
 }
 
 // Probably a void function, but often returns a useful value.
@@ -1355,8 +1359,14 @@ static int sceNetApctlInit(MIPSState *mips, int stackSize, int initPriority) {
 	apctlEvents.clear();
 	netApctlState = PSP_NET_APCTL_STATE_DISCONNECTED;
 
-	// Set default value before connected to an AP
-	NetApctl_InitDefaultInfo();
+	if (g_Config.bEmulatePsnConnection) {
+		netApctlInfoId = 1;
+		netApctlState = PSP_NET_APCTL_STATE_GOT_IP;
+		NetApctl_InitInfo(netApctlInfoId);
+	} else {
+		// Set default value before connected to an AP
+		NetApctl_InitDefaultInfo();
+	}
 
 	// Create APctl fake-Thread
 	netValidateLoopMemory();
@@ -1631,10 +1641,11 @@ static int sceNetApctlDelHandler(u32 handlerID) {
 }
 
 int sceNetApctlConnect(MIPSState *mips, int confId) {
-	if (!g_Config.bEnableWlan)
+	if (!NetWlanEnabled())
 		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_WLAN_SWITCH_OFF);
 
-	if (netApctlState != PSP_NET_APCTL_STATE_DISCONNECTED)
+	const bool alreadyConnected = g_Config.bEmulatePsnConnection && netApctlState == PSP_NET_APCTL_STATE_GOT_IP;
+	if (netApctlState != PSP_NET_APCTL_STATE_DISCONNECTED && !alreadyConnected)
 		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_NOT_DISCONNECTED);
 
 	// Is this confId is the index to the scanning's result data or sceNetApctlGetBSSDescIDListUser result?
@@ -1646,7 +1657,7 @@ int sceNetApctlConnect(MIPSState *mips, int confId) {
 		ret = hleCall(sceNetAdhocctl, int, sceNetAdhocctlConnect, mips, "INFRA");
 	}
 
-	if (netApctlState == PSP_NET_APCTL_STATE_DISCONNECTED) {
+	if (netApctlState == PSP_NET_APCTL_STATE_DISCONNECTED || alreadyConnected) {
 		__UpdateApctlHandlers(0, PSP_NET_APCTL_STATE_JOINING, PSP_NET_APCTL_EVENT_CONNECT_REQUEST, 0);
 	}
 
@@ -1816,7 +1827,7 @@ static bool ApctlScanning(u32 endEvent) {
 
 // This one logs like a syscall because it's called at the end of some.
 static int NetApctl_ScanUser() {
-	if (!g_Config.bEnableWlan)
+	if (!NetWlanEnabled())
 		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_WLAN_SWITCH_OFF);
 
 	// pspautotests net/inet/offline
@@ -1837,7 +1848,7 @@ static int sceNetApctlScanUser() {
 // Looks for one SSID, or any with NULL. It doesn't change the state, and ends with a SCAN_STOP event
 // (pspautotests net/inet/apscan2).
 static int sceNetApctlScanSSID2(u32 ssidAddr) {
-	if (!g_Config.bEnableWlan)
+	if (!NetWlanEnabled())
 		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_WLAN_SWITCH_OFF);
 	std::string ssid;
 	if (ssidAddr != 0) {

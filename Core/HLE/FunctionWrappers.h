@@ -277,6 +277,11 @@ template<auto func> void WrapI_UUIUI(MIPSState *mips) {
 	RETURN(retval);
 }
 
+template<auto func> void WrapI_UIUIU(MIPSState *mips) {
+	int retval = HLECall<int(u32, int, u32, int, u32), func>(mips, PARAM(0), PARAM(1), PARAM(2), PARAM(3), PARAM(4));
+	RETURN(retval);
+}
+
 template<auto func> void WrapI_V(MIPSState *mips) {
 	int retval = HLECall<int(), func>(mips);
 	RETURN(retval);

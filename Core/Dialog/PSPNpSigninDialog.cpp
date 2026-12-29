@@ -19,6 +19,7 @@
 #include "Common/TimeUtil.h"
 #include "Common/Data/Text/I18n.h"
 #include "Common/Serialize/Serializer.h"
+#include "Core/Config.h"
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Core/MemMapHelpers.h"
 #include "Core/Util/PPGeDraw.h"
@@ -55,6 +56,10 @@ int PSPNpSigninDialog::Init(u32 paramAddr) {
 	WARN_LOG_REPORT_ONCE(PSPNpSigninDialogInit, Log::sceNet, "NpSignin Init Params: %08x, %08x, %08x, %08x", request.npSigninStatus, request.unknown1, request.unknown2, request.unknown3);
 	// An output. Update does nothing unless it's NONE, so a game that reuses its struct would hang.
 	request.npSigninStatus = NP_SIGNIN_STATUS_NONE;
+	if (g_Config.bEmulatePsnConnection) {
+		npSigninState = NP_SIGNIN_STATUS_SUCCESS;
+		__RtcTimeOfDay(&npSigninTimestamp);
+	}
 
 	ChangeStatusInit(NP_INIT_DELAY_US);
 
@@ -111,9 +116,10 @@ int PSPNpSigninDialog::Update(int animSpeed) {
 		DrawBanner();
 		DrawIndicator();
 
+		const u64 runningDelay = g_Config.bEmulatePsnConnection ? 0 : NP_RUNNING_DELAY_US;
 		// TODO: Not sure what should happen here.. may be something like this https://pastebin.com/1eW48zBb ? but we can do test on Open DNAS Server later https://dnas.hashsploit.net/us-gw/
 		// DNAS dialog
-		if (step >= 2 && now - startTime > NP_RUNNING_DELAY_US) {
+		if (step >= 2 && now - startTime > runningDelay) {
 			DrawLogo();
 			DisplayMessage2(di->T("PleaseWait", "Please wait..."));
 			step++;
@@ -125,7 +131,7 @@ int PSPNpSigninDialog::Update(int animSpeed) {
 		}
 		DisplayButtons(DS_BUTTON_CANCEL, di->T("Cancel"));
 		
-		if (step >= 2 && now - startTime > NP_RUNNING_DELAY_US*2) {
+		if (step >= 2 && now - startTime > runningDelay * 2) {
 			if (pendingStatus != SCE_UTILITY_STATUS_FINISHED) {
 				StartFade(false);
 				ChangeStatus(SCE_UTILITY_STATUS_FINISHED, NP_SHUTDOWN_DELAY_US);
@@ -133,7 +139,7 @@ int PSPNpSigninDialog::Update(int animSpeed) {
 			}
 		}
 
-		else if (step == 1 && now - startTime > NP_RUNNING_DELAY_US) {
+		else if (step == 1 && now - startTime > runningDelay) {
 			// Switch to the next message (with DNAS logo)
 			StartFade(true);
 			step++;

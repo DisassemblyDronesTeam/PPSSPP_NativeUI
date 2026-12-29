@@ -122,6 +122,8 @@ void __NetDoState(PointerWrap &p);
 
 int NetApctl_GetState();
 
+// Whether the WLAN is available to games, including the emulated connected state.
+bool NetWlanEnabled();
 bool __NetApctlConnected();
 
 int sceNetApctlConnect(MIPSState *mips, int connIndex);

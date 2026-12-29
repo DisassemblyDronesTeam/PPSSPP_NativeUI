@@ -56,12 +56,35 @@ std::recursive_mutex npAuthEvtMtx;
 std::deque<NpAuthArgs> npAuthEvents;
 std::map<int, NpAuthHandler> npAuthHandlers;
 
+std::string NpEmulatedOnlineId() {
+	std::string id = SanitizeString(g_Config.sInfrastructureUsername, StringRestriction::AlphaNumDashUnderscore, 3, 16);
+	return id.empty() ? "PPSSPP" : id;
+}
+
+std::string NpEmulatedAccountId() {
+	std::string id = NpEmulatedOnlineId();
+	id.resize(16, '0');
+	return id;
+}
+
+std::string NpEmulatedLoginId() {
+	return NpEmulatedOnlineId() + "@ppsspp.local";
+}
+
+std::string NpEmulatedPassword() {
+	return "ppsspp";
+}
+
 void __NpInit() {
 	npAuthInited = false;
 	npSigninState = NP_SIGNIN_STATUS_NONE;
 	npAuthMemStat = {};
 	npSigninTimestamp = {};
 	npTitleId = {};
+	if (g_Config.bEmulatePsnConnection) {
+		npOnlineId = NpEmulatedOnlineId();
+		npSigninState = NP_SIGNIN_STATUS_SUCCESS;
+	}
 }
 
 // Tickets data are in big-endian based on captured packets
@@ -147,11 +170,16 @@ static int sceNpInit()
 {
 	ERROR_LOG(Log::sceNet, "UNIMPL %s()", __FUNCTION__);
 
-	// We'll sanitize an extra time here, just to be safe from ini modifications.
-	if (g_Config.sInfrastructureUsername == SanitizeString(g_Config.sInfrastructureUsername, StringRestriction::AlphaNumDashUnderscore, 3, 16)) {
-		npOnlineId = g_Config.sInfrastructureUsername;
+	if (g_Config.bEmulatePsnConnection) {
+		npOnlineId = NpEmulatedOnlineId();
+		npSigninState = NP_SIGNIN_STATUS_SUCCESS;
 	} else {
-		npOnlineId.clear();
+		// We'll sanitize an extra time here, just to be safe from ini modifications.
+		if (g_Config.sInfrastructureUsername == SanitizeString(g_Config.sInfrastructureUsername, StringRestriction::AlphaNumDashUnderscore, 3, 16)) {
+			npOnlineId = g_Config.sInfrastructureUsername;
+		} else {
+			npOnlineId.clear();
+		}
 	}
 	// NOTE: Checking validity and returning -1 here doesn't seem to work. Instead, we will fail to generate a ticket.
 	return hleLogError(Log::sceNet, 0, "UNIMPL");
@@ -159,8 +187,10 @@ static int sceNpInit()
 
 static int sceNpTerm()
 {
-	// Reset sign in state.
-	npSigninState = NP_SIGNIN_STATUS_NONE;
+	// Reset sign in state, except while emulating a signed-in PSN connection.
+	if (!g_Config.bEmulatePsnConnection) {
+		npSigninState = NP_SIGNIN_STATUS_NONE;
+	}
 
 	// No parameters
 	return hleLogError(Log::sceNet, 0, "UNIMPL");
@@ -717,6 +747,20 @@ static int sceNpRosterDeleteRequest(s32 rosterId) {
 	return hleLogError(Log::sceNet, 0, "UNIMPL");
 }
 
+// Imported by psn_plugin.prx. Keep these permissive so the plugin comes up and leaves the
+// emulated sign-in state alone.
+static int sceNpService_63644C02() {
+	return hleLogInfo(Log::sceNet, 0);
+}
+
+static int sceNpService_B2EA4530(u32 outAddr) {
+	if (!Memory::IsValidRange(outAddr, 8)) {
+		return hleLogError(Log::sceNet, SCE_NP_ERROR_INVALID_ARGUMENT, "invalid arg");
+	}
+	Memory::WriteUnchecked_U64(10 * 60 * 1000, outAddr);
+	return hleLogInfo(Log::sceNet, 0);
+}
+
 const HLEFunction sceNpService[] = {
 	{0X00ACFAC3, &WrapI_V<sceNpServiceTerm>,					"sceNpServiceTerm",						'i', ""       },
 	{0X0F8F5821, &WrapI_UUU<sceNpServiceInit>,					"sceNpServiceInit",						'i', "xxx"    },
@@ -733,6 +777,9 @@ const HLEFunction sceNpService[] = {
 	{0XA01443AA, nullptr,                                       "sceNpRosterGetBlockListEntryCount",    'i', "" },
 	{0X250488F9, nullptr,                                       "sceNpServiceGetMemoryStat",            'i', "" },
 	{0X4B4E4E71, nullptr,                                       "sceNpLookupAbortTransaction ",         'i', "" },
+	// Appended at the end: savestates store the syscall opcode, which encodes the table index.
+	{0X63644C02, &WrapI_V<sceNpService_63644C02>,                "sceNpService_63644C02",                'i', ""   },
+	{0XB2EA4530, &WrapI_U<sceNpService_B2EA4530>,                "sceNpService_B2EA4530",                'i', "x"  },
 };
 
 void Register_sceNpService()

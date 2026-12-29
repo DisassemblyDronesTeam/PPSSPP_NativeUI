@@ -239,6 +239,26 @@ static void BuildPSPSettingsPage(SettingsPage *page) {
 	page->Setting(&g_Config.bGameBootAnimation).EnabledFunc([gameBootAvailable] {
 		return gameBootAvailable;
 	});
+
+	// Per-feature choice between the firmware's own components and PPSSPP's HLE replacements.
+	// The firmware modules are loaded when a game starts, so these can't change under a running game.
+	page->Header("Firmware components (off: built-in emulation)");
+	const auto enableWhenNotRunning = [](SettingItem &item) {
+		item.EnabledFunc([] {
+			return !PSP_IsInited();
+		}).DisabledReason({I18NCat::SYSTEM, "StopGameToChangeSetting", "Stop the game to change this setting"});
+	};
+	enableWhenNotRunning(page->Setting(&g_Config.bLLENetconf));
+	enableWhenNotRunning(page->Setting(&g_Config.bLLESavedata));
+	enableWhenNotRunning(page->Setting(&g_Config.bLLESavedataErr));
+	enableWhenNotRunning(page->Setting(&g_Config.bLLEGameSharing));
+	enableWhenNotRunning(page->Setting(&g_Config.bLLEMsgDialog));
+	enableWhenNotRunning(page->Setting(&g_Config.bLLEOsk));
+	enableWhenNotRunning(page->Setting(&g_Config.bLLEImpose).Hint({I18NCat::SYSTEM, "FirmwareImposeHint", "Runs the firmware's impose library for in-game HOME behavior. The HOME button quit screen and volume bar still come from PPSSPP."}));
+
+	page->Header("PSN and XMB");
+	page->Setting(&g_Config.bEmulatePsnConnection).Hint({I18NCat::SYSTEM, "EmulatePsnConnectionHint", "Pretends the PSP is connected to Wi-Fi and signed in to PSN, so the XMB and games can reach account and network features."});
+	page->Setting(&g_Config.bSmoothGameLaunch).Hint({I18NCat::SYSTEM, "SmoothGameLaunchHint", "Fades the XMB to black and fades into the game when launching from the XMB, instead of showing the loading screen."});
 }
 
 void BuildSystemSettings(SettingsPage *page, SystemPageState *state) {

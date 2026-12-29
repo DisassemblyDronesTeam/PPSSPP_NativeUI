@@ -109,6 +109,9 @@ using namespace std::placeholders;
 static AVIDump avi;
 #endif
 
+static constexpr double SMOOTH_FADE_OUT_TIME = 0.25;
+static constexpr double SMOOTH_FADE_IN_TIME = 0.35;
+
 class FadingChatButton : public UI::ChoiceWithValueDisplay {
 public:
 	using UI::ChoiceWithValueDisplay::ChoiceWithValueDisplay;
@@ -272,6 +275,8 @@ void EmuScreen::ProcessGameBoot(const Path &filename) {
 		_dbg_assert_(!error_string.empty());
 		g_BackgroundAudio.SetGame(Path());
 		bootPending_ = false;
+		smoothLaunch_ = false;
+		smoothFadeIn_ = false;
 		errorMessage_ = error_string;
 		ERROR_LOG(Log::Boot, "Boot failed: %s", errorMessage_.c_str());
 		return;
@@ -310,11 +315,15 @@ void EmuScreen::ProcessGameBoot(const Path &filename) {
 		case CloudFileState::Failed:
 			waitedForCloudDownload_ = false;
 			bootPending_ = false;
+			smoothLaunch_ = false;
+			smoothFadeIn_ = false;
 			errorMessage_ = error;
 			return;
 		case CloudFileState::Cancelled:
 			waitedForCloudDownload_ = false;
 			bootPending_ = false;
+			smoothLaunch_ = false;
+			smoothFadeIn_ = false;
 			screenManager()->switchScreen(new MainScreen());
 			return;
 		case CloudFileState::Local:
@@ -409,6 +418,8 @@ void EmuScreen::ProcessGameBoot(const Path &filename) {
 	// PSP_InitStart can't really fail anymore, unless it's called at the wrong time. It just starts the loader thread.
 	if (!PSP_InitStart(coreParam)) {
 		bootPending_ = false;
+		smoothLaunch_ = false;
+		smoothFadeIn_ = false;
 		ERROR_LOG(Log::Boot, "InitStart ProcessGameBoot error: %s", errorMessage_.c_str());
 		return;
 	}
@@ -416,10 +427,12 @@ void EmuScreen::ProcessGameBoot(const Path &filename) {
 	_dbg_assert_(loadingViewVisible_);
 	_dbg_assert_(loadingViewColor_);
 
-	if (loadingViewColor_)
-		loadingViewColor_->Divert(0xFFFFFFFF, 0.75f);
-	if (loadingViewVisible_)
-		loadingViewVisible_->Divert(UI::V_VISIBLE, 0.75f);
+	if (!smoothLaunch_) {
+		if (loadingViewColor_)
+			loadingViewColor_->Divert(0xFFFFFFFF, 0.75f);
+		if (loadingViewVisible_)
+			loadingViewVisible_->Divert(UI::V_VISIBLE, 0.75f);
+	}
 
 	screenManager()->getDrawContext()->ResetStats();
 
@@ -521,6 +534,11 @@ void EmuScreen::bootComplete() {
 		loadingViewColor_->Divert(0x00FFFFFF, 0.2f);
 	if (loadingViewVisible_)
 		loadingViewVisible_->Divert(UI::V_INVISIBLE, 0.2f);
+
+	if (smoothLaunch_) {
+		smoothFadeIn_ = true;
+		smoothFadeStart_ = time_now_d();
+	}
 
 	std::string gameID = g_paramSFO.GetValueString("DISC_ID");
 	g_Config.TimeTracker().Start(gameID);
@@ -667,12 +685,17 @@ void EmuScreen::sendMessage(UIMessage message, const char *value) {
 		UI::EnableFocusMovement(false);
 
 		// Restart the boot process
+		deferredBoot_.reset();
+		smoothLaunch_ = false;
+		smoothFadeIn_ = false;
 		bootPending_ = true;
 		bootIsReset_ = true;
 		RecreateViews();
 		_dbg_assert_(coreState == CORE_POWERDOWN);
 		if (!PSP_InitStart(PSP_CoreParameter())) {
 			bootPending_ = false;
+			smoothLaunch_ = false;
+			smoothFadeIn_ = false;
 			WARN_LOG(Log::Loader, "Error resetting");
 			screenManager()->switchScreen(new MainScreen());
 			return;
@@ -712,6 +735,9 @@ void EmuScreen::sendMessage(UIMessage message, const char *value) {
 			// Otherwise, we can get strange results with game-specific settings.
 			screenManager()->cancelScreensAbove(this);
 
+			deferredBoot_.reset();
+			smoothLaunch_ = false;
+			smoothFadeIn_ = false;
 			bootPending_ = true;
 			bootIsReset_ = false;
 			gamePath_ = newGamePath;
@@ -1577,22 +1603,46 @@ ViewLayoutMode EmuScreen::LayoutMode() const {
 	return TouchControlsLayoutMode();
 }
 
+void EmuScreen::StartBootRequest(const BootRequest &request) {
+	Achievements::UnloadGame();
+	PSP_Shutdown(true);
+	screenManager()->cancelScreensAbove(this);
+	bootPending_ = true;
+	bootIsReset_ = false;
+	gamePath_ = request.fileToStart;
+	mountIso_ = request.mountIso;
+	// Coming back to the XMB mustn't auto-start the disc again.
+	umdAutoboot_.reset();
+	launchedFromVSH_ = request.launchedFromVSH;
+	vshmainArgs_ = request.vshmainArgs;
+	RecreateViews();
+}
+
 void EmuScreen::update() {
 	// The emulated system asking for a reboot: the XMB starting a game, or a game going back to it.
 	BootRequest request;
 	if (coreState == CORE_POWERDOWN && PSP_GetBootState() == BootState::Complete && !bootPending_ && PSP_TakeBootRequest(&request)) {
-		Achievements::UnloadGame();
-		PSP_Shutdown(true);
-		screenManager()->cancelScreensAbove(this);
-		bootPending_ = true;
-		bootIsReset_ = false;
-		gamePath_ = request.fileToStart;
-		mountIso_ = request.mountIso;
-		// Coming back to the XMB mustn't auto-start the disc again.
-		umdAutoboot_.reset();
-		launchedFromVSH_ = request.launchedFromVSH;
-		vshmainArgs_ = request.vshmainArgs;
-		RecreateViews();
+		if (g_Config.bSmoothGameLaunch && request.launchedFromVSH && !deferredBoot_) {
+			deferredBoot_ = std::make_unique<BootRequest>(request);
+			smoothFadeOutStart_ = time_now_d();
+			smoothLaunch_ = false;
+			smoothFadeIn_ = false;
+		} else {
+			smoothLaunch_ = false;
+			smoothFadeIn_ = false;
+			StartBootRequest(request);
+		}
+	}
+	if (deferredBoot_ && time_now_d() - smoothFadeOutStart_ >= SMOOTH_FADE_OUT_TIME) {
+		BootRequest req = std::move(*deferredBoot_);
+		deferredBoot_.reset();
+		smoothLaunch_ = true;
+		smoothFadeIn_ = false;
+		StartBootRequest(req);
+	}
+	if (smoothFadeIn_ && time_now_d() - smoothFadeStart_ >= SMOOTH_FADE_IN_TIME) {
+		smoothFadeIn_ = false;
+		smoothLaunch_ = false;
 	}
 
 	if (gameBoot_) {
@@ -1760,7 +1810,7 @@ void EmuScreen::update() {
 bool EmuScreen::checkPowerDown() {
 	// This is for handling things like sceKernelExitGame().
 	// Also for REQUEST_STOP.
-	if (coreState == CORE_POWERDOWN && PSP_GetBootState() == BootState::Complete && !bootPending_) {
+	if (coreState == CORE_POWERDOWN && PSP_GetBootState() == BootState::Complete && !bootPending_ && !deferredBoot_) {
 		if (PSP_HasBootRequest()) {
 			// Not powering down: update() boots what it asks for.
 			return false;
@@ -2093,6 +2143,9 @@ ScreenRenderFlags EmuScreen::RunEmulation(bool skipBufferEffects) {
 			PSP_Shutdown(true);
 
 			// Restart the boot process
+			deferredBoot_.reset();
+			smoothLaunch_ = false;
+			smoothFadeIn_ = false;
 			bootPending_ = true;
 			bootIsReset_ = true;
 			RecreateViews();
@@ -2195,6 +2248,8 @@ ScreenRenderFlags EmuScreen::RunEmulation(bool skipBufferEffects) {
 }
 
 bool EmuScreen::hasVisibleUI() {
+	if (deferredBoot_ || smoothLaunch_)
+		return true;
 	if (gameBoot_ && gameBoot_->IsPlaying())
 		return true;
 	if (imposeHome_->IsVisible())
@@ -2290,6 +2345,22 @@ void EmuScreen::renderUI() {
 			// We're somehow in ERROR or STEPPING without a crash dump. This case is what lead
 			// to the bare "Resume" and "Reset" buttons without a crash dump before, in cases
 			// where we were unable to ignore memory errors.
+		}
+	}
+
+	// Smooth launch from the XMB: fade out its frame, hold black while booting, then fade in.
+	if (deferredBoot_ || smoothLaunch_) {
+		const double now = time_now_d();
+		uint32_t fadeColor = 0xFF000000;
+		if (deferredBoot_) {
+			const double t = clamp_value((now - smoothFadeOutStart_) / SMOOTH_FADE_OUT_TIME, 0.0, 1.0);
+			fadeColor = (uint32_t)(t * 255.0) << 24;
+		} else if (smoothFadeIn_) {
+			const double t = clamp_value(1.0 - (now - smoothFadeStart_) / SMOOTH_FADE_IN_TIME, 0.0, 1.0);
+			fadeColor = (uint32_t)(t * 255.0) << 24;
+		}
+		if (fadeColor) {
+			ctx->FillRect(UI::Drawable(fadeColor), ctx->GetBounds());
 		}
 	}
 

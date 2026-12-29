@@ -73,9 +73,12 @@ int PSPNetconfDialog::Init(u32 paramAddr) {
 	requestAddr = paramAddr;
 
 	NOTICE_LOG(Log::sceUtility, "PSPNetConfDialog Init");
-	jsonReady_ = false;
-	// Kick off a request to the infra-dns.json since we'll need it later.
-	StartInfraJsonDownload();
+	// With PSN emulation there is no real network setup to wait for, so skip the JSON download.
+	jsonReady_ = g_Config.bEmulatePsnConnection;
+	if (!jsonReady_) {
+		// Kick off a request to the infra-dns.json since we'll need it later.
+		StartInfraJsonDownload();
+	}
 	// Connected, unless it's cancelled.
 	request.common.result = 0;
 
@@ -90,7 +93,7 @@ int PSPNetconfDialog::Init(u32 paramAddr) {
 	scanStep = 0;
 	adhocInitAttempted_ = false;
 	startTime = (u64)(time_now_d() * 1000000.0);
-	showNoWlanNotice_ = !g_Config.bEnableWlan;
+	showNoWlanNotice_ = !NetWlanEnabled();
 
 	StartFade(true);
 	return 0;
@@ -124,6 +127,9 @@ int PSPNetconfDialog::Update(int animSpeed) {
 	u64 now = (u64)(time_now_d() * 1000000.0);
 	
 	std::string json;
+	if (!jsonReady_ && g_Config.bEmulatePsnConnection) {
+		jsonReady_ = true;
+	}
 	if (!jsonReady_ && PollInfraJsonDownload(&json)) {
 		if (!json.empty()) {
 			if (!LoadAutoDNS(json)) {
@@ -220,7 +226,7 @@ int PSPNetconfDialog::Update(int animSpeed) {
 	else if (request.netAction == NETCONF_CONNECT_ADHOC || request.netAction == NETCONF_CREATE_ADHOC || request.netAction == NETCONF_JOIN_ADHOC) {
 		if (!netAdhocctlInited && !adhocInitAttempted_) {
 			adhocInitAttempted_ = true;
-			if (!g_Config.bEnableWlan) {
+			if (!NetWlanEnabled()) {
 				connResult = SCE_NET_ADHOCCTL_ERROR_WLAN_SWITCH_OFF;
 			} else {
 				u32 productSize = (u32)sizeof(SceNetAdhocctlAdhocId);
@@ -430,16 +436,16 @@ void PSPNetconfDialog::DoState(PointerWrap &p) {
 		Do(p, showNoWlanNotice_);
 	} else if (p.mode == p.MODE_READ) {
 		// requestAddr is kept: most likely the same address in the same game.
-		showNoWlanNotice_ = !g_Config.bEnableWlan;
+		showNoWlanNotice_ = !NetWlanEnabled();
 	}
 
 	if (p.mode == p.MODE_READ) {
 		// The connect timeout starts over. The DNS config the json gave isn't in the state, so get
 		// it again (it's cached).
 		startTime = (u64)(time_now_d() * 1000000.0);
-		jsonReady_ = false;
+		jsonReady_ = g_Config.bEmulatePsnConnection;
 		adhocInitAttempted_ = false;
-		if (ReadStatus() != SCE_UTILITY_STATUS_NONE) {
+		if (!jsonReady_ && ReadStatus() != SCE_UTILITY_STATUS_NONE) {
 			StartInfraJsonDownload();
 		}
 	}
