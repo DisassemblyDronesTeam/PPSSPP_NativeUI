@@ -1362,6 +1362,7 @@ void killAdhocctlClient(bool due_to_error, const std::lock_guard<std::mutex> &lo
 		g_OSD.Show(OSDType::MESSAGE_ERROR, std::string(n->T("Disconnected from AdhocServer")));
 	}
 
+	ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl client killed dueToError=%d group=%.8s inGroup=%d groupJoinInFlight=%d abandoned=%d", due_to_error ? 1 : 0, (const char *)parameter.group_name.data, NetAdhocctl_InServerGroup() ? 1 : 0, groupJoinInFlight ? 1 : 0, abandonedGroupJoins);
 	g_adhocServerConnected = false;
 
 	destroy_adhocctl_session(adhocctlHandle);
@@ -1486,6 +1487,9 @@ static void AdhocctlLogin(bool resolve, bool bind, struct adhocctl_addr_v4 bindA
 
 		// Connect to Adhoc Server
 		handle = create_adhocctl_v1_session_v4(&adhocctl_addr, bind ? &bindAddr : NULL, (char *)productCode.data, (char *)nickname.data, (char *)mac.data, useUdp, should_abort_adhocctl_connection, NULL);
+		if (handle) {
+			ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl logged in handle=%p server=%s:%u group=%.8s productType=%d product=%.9s udp=%d bind=%d", handle, ip2str(server_ip.in.sin_addr).c_str(), ntohs(server_ip.in.sin_port), (const char *)parameter.group_name.data, (int)productCode.type, (const char *)productCode.data, useUdp ? 1 : 0, bind ? 1 : 0);
+		}
 		if (!handle && friendFinderRunning) {
 			auto n = GetI18NCategory(I18NCat::NETWORKING);
 			ERROR_LOG(Log::sceNet, "Failed connecting to adhocctl server [%s/%s:%u]", g_Config.sProAdhocServer.c_str(), ip2str(server_ip.in.sin_addr).c_str(), ntohs(server_ip.in.sin_port));
@@ -1517,6 +1521,7 @@ static void StartAdhocctlLogin() {
 
 	SceNetEtherAddr address;
 	getLocalMac(&address);
+	ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl login start group=%.8s productType=%d product=%.9s mac=%s channel=%d udp=%d server=%s", (const char *)parameter.group_name.data, (int)product_code.type, (const char *)product_code.data, mac2str(&address).c_str(), parameter.channel, netAdhocUseUdp ? 1 : 0, g_Config.sProAdhocServer.c_str());
 
 	adhocctlLoginDone = false;
 	adhocctlLoginHandle = nullptr;
@@ -1534,9 +1539,11 @@ static void FinishAdhocctlLogin() {
 	isAdhocctlNeedLogin = false;
 
 	if (!handle) {
+		ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl login finished without handle group=%.8s", (const char *)parameter.group_name.data);
 		g_adhocServerConnected = false;
 		return;
 	}
+	ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl login finished handle=%p firstLogin=%d group=%.8s", handle, adhocctlLoggedIn ? 0 : 1, (const char *)parameter.group_name.data);
 
 	{
 		const std::lock_guard<std::mutex> adhocctl_guard(adhocctlMutex);
@@ -1688,8 +1695,10 @@ void friendFinderPoll() {
 		case ADHOCCTL_CLIENT_EVENT_WOULD_BLOCK:
 			break;
 		case ADHOCCTL_CLIENT_EVENT_LEADER_MAC:{
+			ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl BSSID leader=%s abandoned=%d groupJoinInFlight=%d group=%.8s inGroup=%d mode=%d", mac2str((SceNetEtherAddr *)adhocctl_event.leader_mac.mac).c_str(), abandonedGroupJoins, groupJoinInFlight ? 1 : 0, (const char *)parameter.group_name.data, NetAdhocctl_InServerGroup() ? 1 : 0, adhocctlCurrentMode);
 			INFO_LOG(Log::sceNet, "FriendFinder: Incoming OPCODE_CONNECT_BSSID [%s]", mac2str((SceNetEtherAddr *)adhocctl_event.leader_mac.mac).c_str());
 			if (abandonedGroupJoins > 0) {
+				ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl ignoring BSSID of abandoned join remaining=%d", abandonedGroupJoins - 1);
 				abandonedGroupJoins--;
 				INFO_LOG(Log::sceNet, "FriendFinder: Ignoring the BSSID of an abandoned group join");
 				break;
@@ -1756,10 +1765,12 @@ void friendFinderPoll() {
 			INFO_LOG(Log::sceNet, "FriendFinder: Incoming OPCODE_CONNECT [%s][%s][%s]", mac2str((SceNetEtherAddr *)adhocctl_event.connect.mac).c_str(), ip2str(*(in_addr*)&ipaddr).c_str(), adhocctl_event.connect.nickname);
 			// A player of an abandoned join's group, or of one we've left (the server didn't know yet).
 			if (abandonedGroupJoins > 0 || !NetAdhocctl_InServerGroup()) {
+				ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl ignoring CONNECT peer=%s ip=%s nick=%s abandoned=%d inGroup=%d group=%.8s", mac2str((SceNetEtherAddr *)adhocctl_event.connect.mac).c_str(), ip2str(*(in_addr*)&ipaddr).c_str(), adhocctl_event.connect.nickname, abandonedGroupJoins, NetAdhocctl_InServerGroup() ? 1 : 0, (const char *)parameter.group_name.data);
 				INFO_LOG(Log::sceNet, "FriendFinder: Ignoring a player of a group we're not joining");
 				break;
 			}
 
+			ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl peer joined peer=%s ip=%s nick=%s abandoned=%d inGroup=%d group=%.8s", mac2str((SceNetEtherAddr *)adhocctl_event.connect.mac).c_str(), ip2str(*(in_addr*)&ipaddr).c_str(), adhocctl_event.connect.nickname, abandonedGroupJoins, NetAdhocctl_InServerGroup() ? 1 : 0, (const char *)parameter.group_name.data);
 			// Add User
 			addFriend(adhocctl_event.connect);
 
@@ -1820,6 +1831,7 @@ void friendFinderPoll() {
 			break;
 		}
 		case ADHOCCTL_CLIENT_EVENT_DISCONNECT:{
+			ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl peer disconnect ip=%s inGroup=%d group=%.8s", ip2str(*(in_addr*)&adhocctl_event.disconnect.id).c_str(), NetAdhocctl_InServerGroup() ? 1 : 0, (const char *)parameter.group_name.data);
 			// Log Incoming Peer Delete Request
 			INFO_LOG(Log::sceNet, "FriendFinder: Incoming Peer Data Delete Request...");
 

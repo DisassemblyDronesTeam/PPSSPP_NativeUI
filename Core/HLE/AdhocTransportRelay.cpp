@@ -121,6 +121,7 @@ static bool takeRelayConnectedHandle(AdhocSocket *sock) {
 	sock->postofficeHandle = handle;
 	sock->connectThreadDone = true;
 	sock->connectThreadResult = 0;
+	ERROR_LOG(Log::sceNet, "RelayDiag: PTP connect completed lport=%u pport=%u peer=%s handle=%p", sock->data.ptp.lport, sock->data.ptp.pport, mac2str(&sock->data.ptp.paddr).c_str(), handle);
 	return true;
 }
 
@@ -132,8 +133,10 @@ static void abandonRelayConnect(AdhocSocket *sock) {
 	std::shared_ptr<RelayConnectState> state = it->second;
 	relayConnects.erase(it);
 	void *handle = nullptr;
+	bool done = false;
 	{
 		std::lock_guard<std::mutex> lock(state->mutex);
+		done = state->done;
 		state->abandoned = true;
 		state->cancel.store(true);
 		if (state->handle != NULL) {
@@ -141,6 +144,7 @@ static void abandonRelayConnect(AdhocSocket *sock) {
 			state->handle = nullptr;
 		}
 	}
+	ERROR_LOG(Log::sceNet, "RelayDiag: abandoning PTP connect lport=%u pport=%u peer=%s done=%d handle=%p", sock->data.ptp.lport, sock->data.ptp.pport, mac2str(&sock->data.ptp.paddr).c_str(), done ? 1 : 0, handle);
 	if (handle != NULL) {
 		ptp_close(handle);
 	}
@@ -148,6 +152,7 @@ static void abandonRelayConnect(AdhocSocket *sock) {
 
 void RelayTransport::CloseHostSocket(AdhocSocket *sock) {
 	if (sock->type == SOCK_PTP) {
+		ERROR_LOG(Log::sceNet, "RelayDiag: CloseHostSocket PTP id=%d lport=%u pport=%u state=%d peer=%s handle=%p", sock->data.ptp.id, sock->data.ptp.lport, sock->data.ptp.pport, sock->data.ptp.state, mac2str(&sock->data.ptp.paddr).c_str(), sock->postofficeHandle);
 		abandonRelayConnect(sock);
 		void *socket = sock->postofficeHandle;
 		if (socket != NULL) {
@@ -313,14 +318,40 @@ int RelayTransport::PdpSendTo(int id, const SceNetEtherAddr *mac, uint16_t dport
 	return SOCKET_ERROR;
 }
 
+// Blocks received from the relay are queued and released at the PSP's block spacing. The queue holds
+// up to the socket's buffer size, so a receiver that stops reading still holds the sender back.
+struct RelayPtpBlock {
+	std::vector<u8> data;
+	u64 readableAt;
+};
+
+struct RelayPtpQueue {
+	std::deque<RelayPtpBlock> blocks;
+	size_t offset = 0; // already read from the first block
+	size_t bytes = 0; // left in all of them
+	u64 lastReadableAt = 0;
+	bool offNetworkLogged = false;
+	bool deadLogged = false;
+	bool firstBlockLogged = false;
+};
+
+static std::map<const AdhocSocket *, RelayPtpQueue> relayPtpQueues;
+
 static int ptp_send_postoffice(int idx, const void *data, int *len) {
 	// Out of the group, the send succeeds and the data goes nowhere (pspautotests net/adhoc/pair/vanish),
 	// whatever became of the relay meanwhile.
 	if (offAdhocNetwork()) {
+		AdhocSocket *internal = adhocSockets[idx];
+		RelayPtpQueue &queue = relayPtpQueues[internal];
+		if (!queue.offNetworkLogged) {
+			queue.offNetworkLogged = true;
+			ERROR_LOG(Log::sceNet, "RelayDiag: PTP send dropped by off-network id=%d lport=%u pport=%u peer=%s state=%d len=%d", idx + 1, internal->data.ptp.lport, internal->data.ptp.pport, mac2str(&internal->data.ptp.paddr).c_str(), internal->data.ptp.state, *len);
+		}
 		return 0;
 	}
 
 	if (relayDisabled) {
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP send failed by disabled relay id=%d lport=%u len=%d", idx + 1, adhocSockets[idx]->data.ptp.lport, *len);
 		return SOCKET_ERROR;
 	}
 
@@ -332,6 +363,7 @@ static int ptp_send_postoffice(int idx, const void *data, int *len) {
 	}
 
 	if (ptpPeerGone(internal)) {
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP send failed because peer left id=%d lport=%u pport=%u peer=%s len=%d", idx + 1, internal->data.ptp.lport, internal->data.ptp.pport, mac2str(&internal->data.ptp.paddr).c_str(), *len);
 		return SOCKET_ERROR;
 	}
 
@@ -348,6 +380,7 @@ static int ptp_send_postoffice(int idx, const void *data, int *len) {
 		// the session is dead, need to be reflected to the other side
 		// this is not necessarily a relay failure, could simply be the other side disconnecting
 		//handle_relay_connect_failure();
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP send saw dead session id=%d lport=%u pport=%u peer=%s len=%d handle=%p", idx + 1, internal->data.ptp.lport, internal->data.ptp.pport, mac2str(&internal->data.ptp.paddr).c_str(), *len, internal->postofficeHandle);
 		return SOCKET_ERROR;
 	}
 	if (ptp_send_status == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK) {
@@ -374,24 +407,17 @@ int RelayTransport::PtpSendNow(int id, const char *data, int len) {
 // net/adhoc/pair/ptpsegments, ptpmsg). Capcom Classics Collection Reloaded's Street Fighter II needs the
 // split. So the relay session runs in block boundary mode, each block it hands over is queued here, and a
 // block becomes readable no earlier than the previous one plus that gap, counted from when it arrived (the
-// 1 ms poll takes blocks as they come). The queue holds up to the socket's buffer size, so a receiver that
-// stops reading still holds the sender back.
-struct RelayPtpBlock {
-	std::vector<u8> data;
-	u64 readableAt;
-};
-
-struct RelayPtpQueue {
-	std::deque<RelayPtpBlock> blocks;
-	size_t offset = 0; // already read from the first block
-	size_t bytes = 0; // left in all of them
-	u64 lastReadableAt = 0;
-};
-
-static std::map<const AdhocSocket *, RelayPtpQueue> relayPtpQueues;
-
+// 1 ms poll takes blocks as they come).
 static void closeRelayPtpQueue(const AdhocSocket *sock) {
 	relayPtpQueues.erase(sock);
+}
+
+static int relayPtpDead(AdhocSocket *sock, RelayPtpQueue &queue, const char *where) {
+	if (!queue.deadLogged) {
+		queue.deadLogged = true;
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP session dead where=%s id=%d lport=%u pport=%u peer=%s state=%d handle=%p queued=%zu blocks=%zu inGroup=%d", where, sock->data.ptp.id, sock->data.ptp.lport, sock->data.ptp.pport, mac2str(&sock->data.ptp.paddr).c_str(), sock->data.ptp.state, sock->postofficeHandle, queue.bytes, queue.blocks.size(), offAdhocNetwork() ? 0 : 1);
+	}
+	return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
 }
 
 // Takes the blocks that have arrived. Returns AEMU_POSTOFFICE_CLIENT_SESSION_DEAD once the session has ended.
@@ -401,7 +427,7 @@ static int fillRelayPtpQueue(AdhocSocket *sock) {
 	while (queue.bytes < limit) {
 		int next = ptp_peek_next_size(sock->postofficeHandle);
 		if (next == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD) {
-			return next;
+			return relayPtpDead(sock, queue, "peek");
 		}
 		if (next <= 0) {
 			break;
@@ -411,7 +437,7 @@ static int fillRelayPtpQueue(AdhocSocket *sock) {
 		int len = next;
 		int result = ptp_recv(sock->postofficeHandle, (char *)block.data.data(), &len, true);
 		if (result == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD) {
-			return result;
+			return relayPtpDead(sock, queue, "recv");
 		}
 		if (result != AEMU_POSTOFFICE_CLIENT_OK) {
 			break;
@@ -424,6 +450,10 @@ static int fillRelayPtpQueue(AdhocSocket *sock) {
 		}
 		queue.lastReadableAt = block.readableAt;
 		queue.bytes += len;
+		if (!queue.firstBlockLogged) {
+			queue.firstBlockLogged = true;
+			ERROR_LOG(Log::sceNet, "RelayDiag: first PTP block arrived id=%d lport=%u pport=%u peer=%s len=%d", sock->data.ptp.id, sock->data.ptp.lport, sock->data.ptp.pport, mac2str(&sock->data.ptp.paddr).c_str(), len);
+		}
 		queue.blocks.push_back(std::move(block));
 	}
 	return 0;
@@ -446,10 +476,17 @@ static int ptp_recv_postoffice(int idx, void *data, int *len) {
 	// Out of the group, nothing arrives, and the connection doesn't fail either (pspautotests
 	// net/adhoc/pair/vanish), whatever became of the relay meanwhile.
 	if (offAdhocNetwork()) {
+		AdhocSocket *internal = adhocSockets[idx];
+		RelayPtpQueue &queue = relayPtpQueues[internal];
+		if (!queue.offNetworkLogged) {
+			queue.offNetworkLogged = true;
+			ERROR_LOG(Log::sceNet, "RelayDiag: PTP recv blocked by off-network id=%d lport=%u pport=%u peer=%s state=%d len=%d", idx + 1, internal->data.ptp.lport, internal->data.ptp.pport, mac2str(&internal->data.ptp.paddr).c_str(), internal->data.ptp.state, *len);
+		}
 		return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
 	}
 
 	if (relayDisabled) {
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP recv failed by disabled relay id=%d lport=%u", idx + 1, adhocSockets[idx]->data.ptp.lport);
 		return SOCKET_ERROR;
 	}
 
@@ -461,6 +498,7 @@ static int ptp_recv_postoffice(int idx, void *data, int *len) {
 	}
 
 	if (ptpPeerGone(internal)) {
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP recv failed because peer left id=%d lport=%u pport=%u peer=%s", idx + 1, internal->data.ptp.lport, internal->data.ptp.pport, mac2str(&internal->data.ptp.paddr).c_str());
 		return SOCKET_ERROR;
 	}
 
@@ -470,6 +508,7 @@ static int ptp_recv_postoffice(int idx, void *data, int *len) {
 	if (readable == 0) {
 		// What arrived before the other side closed is still delivered (pspautotests net/adhoc/pair/ptpclose).
 		if (fill == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD && queue.bytes == 0) {
+			ERROR_LOG(Log::sceNet, "RelayDiag: PTP recv returning disconnected id=%d lport=%u pport=%u peer=%s queued=%zu blocks=%zu", idx + 1, internal->data.ptp.lport, internal->data.ptp.pport, mac2str(&internal->data.ptp.paddr).c_str(), queue.bytes, queue.blocks.size());
 			return SOCKET_ERROR;
 		}
 		return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
@@ -494,7 +533,8 @@ static int ptp_recv_postoffice(int idx, void *data, int *len) {
 }
 
 int RelayTransport::DoBlockingPtpRecv(AdhocSocketRequest &req, s64 &result) {
-	auto& ptpsocket = adhocSockets[req.id - 1]->data.ptp;
+	auto* sock = adhocSockets[req.id - 1];
+	auto& ptpsocket = sock->data.ptp;
 	int ret = ptp_recv_postoffice(req.id - 1, req.buffer, req.length);
 	if (ret == 0) {
 		// we got data
@@ -503,6 +543,7 @@ int RelayTransport::DoBlockingPtpRecv(AdhocSocketRequest &req, s64 &result) {
 	}
 	if (ret == SOCKET_ERROR) {
 		// the socket died, let the game know
+		ERROR_LOG(Log::sceNet, "RelayDiag: blocking PTP recv disconnected id=%d lport=%u pport=%u peer=%s state=%d handle=%p elapsed=%llu timeout=%u", req.id, ptpsocket.lport, ptpsocket.pport, mac2str(&ptpsocket.paddr).c_str(), ptpsocket.state, sock->postofficeHandle, static_cast<unsigned long long>(CoreTiming::GetGlobalTimeUs() - req.startTime), req.timeout);
 		ptpsocket.state = ADHOC_PTP_STATE_CLOSED;
 		result = SCE_NET_ADHOC_ERROR_DISCONNECTED;
 		return 0;
@@ -513,6 +554,7 @@ int RelayTransport::DoBlockingPtpRecv(AdhocSocketRequest &req, s64 &result) {
 	if (req.timeout == 0 || now - req.startTime <= req.timeout) {
 		return -1;
 	}
+	ERROR_LOG(Log::sceNet, "RelayDiag: blocking PTP recv timed out id=%d lport=%u pport=%u peer=%s state=%d elapsed=%llu timeout=%u", req.id, ptpsocket.lport, ptpsocket.pport, mac2str(&ptpsocket.paddr).c_str(), ptpsocket.state, static_cast<unsigned long long>(now - req.startTime), req.timeout);
 	result = SCE_NET_ADHOC_ERROR_TIMEOUT;
 	DEBUG_LOG(Log::sceNet, "sceNetAdhocPtpRecv[%i]: Socket Error (%i)", req.id, EAGAIN);
 	return 0;
@@ -566,6 +608,8 @@ struct RelayBacklog {
 };
 
 static std::map<const AdhocSocket *, RelayBacklog> relayBacklogs;
+static double lastRelayAcceptErrorTime = 0.0;
+static int lastRelayAcceptErrorState = 0;
 
 // Drops connections whose peer has gone while they wait in the backlog. A dead one would otherwise
 // fill the listener's only slot or be handed to the game as an established connection, which then
@@ -573,7 +617,7 @@ static std::map<const AdhocSocket *, RelayBacklog> relayBacklogs;
 static void pruneRelayBacklog(RelayBacklog &backlog) {
 	for (auto it = backlog.pending.begin(); it != backlog.pending.end(); ) {
 		if (ptp_is_dead(it->handle)) {
-			INFO_LOG(Log::sceNet, "Relay: dropping closed pending connection %p", it->handle);
+			ERROR_LOG(Log::sceNet, "RelayDiag: dropping dead pending PTP connection handle=%p peer=%s port=%u", it->handle, mac2str(&it->mac).c_str(), reverse_port_simple(it->port));
 			ptp_close(it->handle);
 			it = backlog.pending.erase(it);
 		} else {
@@ -591,7 +635,7 @@ static void fillRelayBacklog(int idx) {
 	RelayBacklog &backlog = relayBacklogs[listener];
 	pruneRelayBacklog(backlog);
 	if (listener->postofficeHandle != NULL && ptp_listen_is_dead(listener->postofficeHandle)) {
-		INFO_LOG(Log::sceNet, "Relay: PTP listener on id %d died, recreating it", idx + 1);
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP listener id=%d lport=%u died, recreating (backlog=%zu/%d)", idx + 1, listener->data.ptp.lport, backlog.pending.size(), backlog.size);
 		ptp_listen_close(listener->postofficeHandle);
 		listener->postofficeHandle = NULL;
 	}
@@ -605,9 +649,17 @@ static void fillRelayBacklog(int idx) {
 		connection.handle = ptp_accept(ptp_listen_socket, (char *)&connection.mac, &connection.port, true, true, NULL, NULL, &state);
 		if (connection.handle == NULL) {
 			if (state == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD) {
+				ERROR_LOG(Log::sceNet, "RelayDiag: PTP accept saw dead listener id=%d lport=%u handle=%p backlog=%zu/%d", idx + 1, listener->data.ptp.lport, listener->postofficeHandle, backlog.pending.size(), backlog.size);
 				handle_relay_connect_failure();
 				ptp_listen_close(listener->postofficeHandle);
 				listener->postofficeHandle = NULL;
+			} else if (state != AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK) {
+				double now = time_now_d();
+				if (state != lastRelayAcceptErrorState || now - lastRelayAcceptErrorTime >= 1.0) {
+					ERROR_LOG(Log::sceNet, "RelayDiag: PTP accept failed id=%d lport=%u state=%d handle=%p backlog=%zu/%d", idx + 1, listener->data.ptp.lport, state, listener->postofficeHandle, backlog.pending.size(), backlog.size);
+					lastRelayAcceptErrorTime = now;
+					lastRelayAcceptErrorState = state;
+				}
 			}
 			if (state == AEMU_POSTOFFICE_CLIENT_OUT_OF_MEMORY) {
 				// pretty critical here
@@ -615,7 +667,9 @@ static void fillRelayBacklog(int idx) {
 			}
 			return;
 		}
+		lastRelayAcceptErrorState = 0;
 		handle_relay_connect_success();
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP accepted pending connection id=%d lport=%u peer=%s:%u handle=%p backlog=%zu/%d", idx + 1, listener->data.ptp.lport, mac2str(&connection.mac).c_str(), reverse_port_simple(connection.port), connection.handle, backlog.pending.size() + 1, backlog.size);
 		backlog.pending.push_back(connection);
 	}
 }
@@ -626,7 +680,11 @@ static void closeRelayBacklog(const AdhocSocket *listener) {
 	if (it == relayBacklogs.end()) {
 		return;
 	}
+	if (!it->second.pending.empty()) {
+		ERROR_LOG(Log::sceNet, "RelayDiag: closing PTP listen backlog lport=%u with %zu unconsumed connection(s)", listener->data.ptp.lport, it->second.pending.size());
+	}
 	for (auto &connection : it->second.pending) {
+		ERROR_LOG(Log::sceNet, "RelayDiag: closing unconsumed accepted PTP connection handle=%p peer=%s:%u", connection.handle, mac2str(&connection.mac).c_str(), reverse_port_simple(connection.port));
 		ptp_close(connection.handle);
 	}
 	relayBacklogs.erase(it);
@@ -696,7 +754,7 @@ void RelayTransport::Poll() {
 	double start = time_now_d();
 	while (relayConnectInFlight()) {
 		if (time_now_d() - start > RELAY_CONNECT_WAIT_SECONDS) {
-			WARN_LOG(Log::sceNet, "Relay: a PTP connect took over %.1f s, no longer waiting for it", RELAY_CONNECT_WAIT_SECONDS);
+			ERROR_LOG(Log::sceNet, "RelayDiag: PTP connect took over %.1f s, no longer waiting for it", RELAY_CONNECT_WAIT_SECONDS);
 			relayConnectInFlight(true);
 			break;
 		}
@@ -771,6 +829,7 @@ static int ptp_accept_postoffice(int idx, SceNetEtherAddr *saddr, uint16_t *spor
 		*sport = reverse_port_simple(port_cpy);
 	}
 
+	ERROR_LOG(Log::sceNet, "RelayDiag: PTP accept consumed id=%d lport=%u peer=%s:%u handle=%p backlogLeft=%zu", i + 1, internal->data.ptp.lport, mac2str(&mac_cpy).c_str(), reverse_port_simple(port_cpy), internal->postofficeHandle, backlog.pending.size());
 	INFO_LOG(Log::sceNet, "%s: accepted ptp socket with id %d %p", __func__, i + 1, internal->postofficeHandle);
 	return i + 1;
 }
@@ -787,17 +846,19 @@ int RelayTransport::DoBlockingPtpAccept(AdhocSocketRequest &req, s64 &result) {
 	if (req.timeout == 0 || now - req.startTime <= req.timeout) {
 		return -1;
 	}
+	AdhocSocket *listener = adhocSockets[req.id - 1];
+	ERROR_LOG(Log::sceNet, "RelayDiag: blocking PTP accept timed out id=%d lport=%u elapsed=%llu timeout=%u handle=%p inGroup=%d", req.id, listener ? listener->data.ptp.lport : 0, (unsigned long long)(now - req.startTime), req.timeout, listener ? listener->postofficeHandle : nullptr, NetAdhocctl_InServerGroup() ? 1 : 0);
 	result = SCE_NET_ADHOC_ERROR_TIMEOUT;
 	DEBUG_LOG(Log::sceNet, "sceNetAdhocPtpAccept[%i]: Socket Error (%i)", req.id, EAGAIN);
 	return 0;
 }
 
 static int ptp_connect_postoffice(int idx, const char *caller) {
+	AdhocSocket *internal = adhocSockets[idx];
 	if (relayDisabled) {
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP connect refused because relay is disabled id=%d lport=%u pport=%u peer=%s", idx + 1, internal->data.ptp.lport, internal->data.ptp.pport, mac2str(&internal->data.ptp.paddr).c_str());
 		return SCE_NET_ADHOC_ERROR_CONNECTION_REFUSED;
 	}
-
-	AdhocSocket *internal = adhocSockets[idx];
 
 	struct aemu_postoffice_sock_addr addr;
 	auto server_ip = GetAdhocServerIP();
@@ -835,6 +896,7 @@ static int ptp_connect_postoffice(int idx, const char *caller) {
 	fixGameMac(&daddr);
 	int lport = offset_port_simple(internal->data.ptp.lport);
 	int dport = offset_port_simple(internal->data.ptp.pport);
+	ERROR_LOG(Log::sceNet, "RelayDiag: starting PTP connect worker id=%d caller=%s local=%s lport=%d(off %d) peer=%s dport=%d(off %d) udp=%d", idx + 1, caller, mac2str(&laddr).c_str(), (int)internal->data.ptp.lport, lport, mac2str(&daddr).c_str(), (int)internal->data.ptp.pport, dport, netAdhocUseUdp ? 1 : 0);
 	std::thread connectThread([state, addr, laddr, daddr, lport, dport, idx, caller] {
 		int connect_state = 0;
 		void *ptp_socket = ptp_connect_v4(&addr, (const char *)&laddr, lport, (const char *)&daddr, dport, netAdhocUseUdp, true, relayConnectAborted, state.get(), &connect_state);
@@ -851,19 +913,27 @@ static int ptp_connect_postoffice(int idx, const char *caller) {
 				}
 			}
 			if (abandoned) {
+				ERROR_LOG(Log::sceNet, "RelayDiag: PTP connect worker closing abandoned handle id=%d handle=%p", idx + 1, ptp_socket);
 				INFO_LOG(Log::sceNet, "Relay: closing handle of abandoned ptp connect on id %d", idx + 1);
 				ptp_close(ptp_socket);
 			} else {
+				ERROR_LOG(Log::sceNet, "RelayDiag: PTP connect worker succeeded id=%d caller=%s handle=%p peer=%s lport=%d dport=%d", idx + 1, caller, ptp_socket, mac2str(&daddr).c_str(), lport, dport);
 				// ptp connect result is not used for checking if relay is working
 				INFO_LOG(Log::sceNet, "%s: connected ptp socket with id %d %p", caller, idx + 1, ptp_socket);
 			}
 		} else {
+			bool abandoned = false;
 			{
 				std::lock_guard<std::mutex> lock(state->mutex);
 				if (!state->abandoned) {
 					state->result = SCE_NET_ADHOC_ERROR_CONNECTION_REFUSED;
 					state->done = true;
+				} else {
+					abandoned = true;
 				}
+			}
+			if (!abandoned) {
+				ERROR_LOG(Log::sceNet, "RelayDiag: PTP connect worker failed id=%d caller=%s connect_state=%d peer=%s lport=%d dport=%d", idx + 1, caller, connect_state, mac2str(&daddr).c_str(), lport, dport);
 			}
 			// do not count ptp connect failure as relay failure, since it could be the other client not accepting the connection
 			ERROR_LOG(Log::sceNet, "%s: failed connecting to ptp socket, %d", caller, connect_state);
@@ -888,6 +958,7 @@ int RelayTransport::PtpConnect(int id, const sockaddr_in &sin, int *error) {
 		return 0;
 	}
 	if (isLocalMac(&sock->data.ptp.paddr) && !isPTPPortInUse(sock->data.ptp.pport, true)) {
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP connect to self refused id=%d lport=%u pport=%u peer=%s", id, sock->data.ptp.lport, sock->data.ptp.pport, mac2str(&sock->data.ptp.paddr).c_str());
 		*error = ECONNREFUSED;
 		return SOCKET_ERROR;
 	}
@@ -1122,7 +1193,14 @@ static int ptp_open_postoffice(const SceNetEtherAddr *saddr, uint16_t sport, con
 }
 
 int RelayTransport::PtpOpen(const SceNetEtherAddr *saddr, int sport, const SceNetEtherAddr *daddr, int dport, int bufsize, int rexmt_int, int rexmt_cnt, int flag) {
-	return ptp_open_postoffice(saddr, sport, daddr, dport, bufsize, rexmt_int, rexmt_cnt);
+	int id = ptp_open_postoffice(saddr, sport, daddr, dport, bufsize, rexmt_int, rexmt_cnt);
+	if (id > 0) {
+		AdhocSocket *sock = adhocSockets[id - 1];
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP open id=%d lport=%u pport=%u peer=%s buf=%d rexmt=%d/%d flag=%d inGroup=%d", id, sock->data.ptp.lport, sock->data.ptp.pport, mac2str(&sock->data.ptp.paddr).c_str(), bufsize, rexmt_int, rexmt_cnt, flag, NetAdhocctl_InServerGroup() ? 1 : 0);
+	} else {
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP open failed lport=%d pport=%d peer=%s result=%d relayDisabled=%d", sport, dport, mac2str(daddr).c_str(), id, relayDisabled ? 1 : 0);
+	}
+	return id;
 }
 
 int RelayTransport::PtpAccept(int id, SceNetEtherAddr *addr, uint16_t *port, int timeout, int flag) {
@@ -1144,6 +1222,7 @@ int RelayTransport::PtpAccept(int id, SceNetEtherAddr *addr, uint16_t *port, int
 
 static int ptp_close_postoffice(int idx) {
 	AdhocSocket *internal = adhocSockets[idx];
+	ERROR_LOG(Log::sceNet, "RelayDiag: ptp_close_postoffice id=%d lport=%u pport=%u peer=%s state=%d handle=%p", idx + 1, internal->data.ptp.lport, internal->data.ptp.pport, mac2str(&internal->data.ptp.paddr).c_str(), internal->data.ptp.state, internal->postofficeHandle);
 
 	abandonRelayConnect(internal);
 
@@ -1219,7 +1298,11 @@ static int ptp_listen_postoffice(const SceNetEtherAddr *saddr, uint16_t sport, u
 int RelayTransport::PtpListen(const SceNetEtherAddr *saddr, int sport, int bufsize, int rexmt_int, int rexmt_cnt, int backlog, bool isClient, int flag) {
 	int id = ptp_listen_postoffice(saddr, sport, bufsize, rexmt_int, rexmt_cnt);
 	if (id > 0) {
-		relayBacklogs[adhocSockets[id - 1]].size = std::max(1, backlog);
+		RelayBacklog &b = relayBacklogs[adhocSockets[id - 1]];
+		b.size = std::max(1, backlog);
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP listen id=%d lport=%u backlog=%d handle=%p buf=%d rexmt=%d/%d flag=%d inGroup=%d", id, adhocSockets[id - 1]->data.ptp.lport, b.size, adhocSockets[id - 1]->postofficeHandle, bufsize, rexmt_int, rexmt_cnt, flag, NetAdhocctl_InServerGroup() ? 1 : 0);
+	} else {
+		ERROR_LOG(Log::sceNet, "RelayDiag: PTP listen failed lport=%d result=%d relayDisabled=%d inGroup=%d", sport, id, relayDisabled ? 1 : 0, NetAdhocctl_InServerGroup() ? 1 : 0);
 	}
 	return id;
 }
@@ -1232,6 +1315,7 @@ int RelayTransport::PtpSend(int id, const char *data, int *len, int timeout, int
 		return 0;
 	}
 	if (sent == SOCKET_ERROR) {
+		ERROR_LOG(Log::sceNet, "RelayDiag: PtpSend id=%d lport=%u pport=%u peer=%s state=%d len=%d -> DISCONNECTED", id, ptpsocket.lport, ptpsocket.pport, mac2str(&ptpsocket.paddr).c_str(), ptpsocket.state, *len);
 		ptpsocket.state = ADHOC_PTP_STATE_CLOSED;
 		return SCE_NET_ADHOC_ERROR_DISCONNECTED;
 	}
@@ -1256,6 +1340,7 @@ int RelayTransport::PtpRecv(int id, void *buf, int *len, int timeout, int flag) 
 	}
 	if (received == SOCKET_ERROR) {
 		// the socket died, let the game know
+		ERROR_LOG(Log::sceNet, "RelayDiag: PtpRecv id=%d lport=%u pport=%u peer=%s state=%d len=%d -> DISCONNECTED", id, ptpsocket.lport, ptpsocket.pport, mac2str(&ptpsocket.paddr).c_str(), ptpsocket.state, *len);
 		ptpsocket.state = ADHOC_PTP_STATE_CLOSED;
 		DEBUG_LOG(Log::sceNet, "sceNetAdhocPtpRecv[%i:%u]: Result:%i (Error:%i)", id, ptpsocket.lport, received, 0);
 		return SCE_NET_ADHOC_ERROR_DISCONNECTED;

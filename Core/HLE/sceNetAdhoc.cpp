@@ -633,8 +633,11 @@ static void __AdhocctlNotify(u64 userdata, int cyclesLate) {
 			case OPCODE_CONNECT:{
 				call_status = adhocctl_connect(adhocctlHandle, (char *)req.group.data);
 				if (call_status == ADHOCCTL_CALL_SUCCESS) {
+					ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl connect sent group=%.8s handle=%p inGroupBefore=%d", (const char *)req.group.data, adhocctlHandle, adhocctlInServerGroup ? 1 : 0);
 					adhocctlInServerGroup = true;
 					groupJoinInFlight = true;
+				} else if (call_status == ADHOCCTL_CALL_ERROR) {
+					ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl connect error group=%.8s handle=%p", (const char *)req.group.data, adhocctlHandle);
 				}
 				break;
 			}
@@ -644,6 +647,9 @@ static void __AdhocctlNotify(u64 userdata, int cyclesLate) {
 			}
 			case OPCODE_DISCONNECT:{
 				call_status = adhocctl_disconnect(adhocctlHandle);
+				if (call_status != ADHOCCTL_CALL_WOULDBLOCK) {
+					ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl disconnect request status=%d handle=%p", (int)call_status, adhocctlHandle);
+				}
 				break;
 			}
 			case OPCODE_LOGIN:{
@@ -687,6 +693,7 @@ static void __AdhocctlNotify(u64 userdata, int cyclesLate) {
 				// https://github.com/hrydgard/ppsspp/commit/23efd22efbc7a43522d8200f5a3ea7af809ffd06
 				// https://github.com/hrydgard/ppsspp/issues/22806
 				if (req.opcode != OPCODE_LOGIN) {
+					ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl request timed out opcode=%d group=%.8s state=%d inGroup=%d handle=%p busy=%d", req.opcode, (const char *)req.group.data, adhocctlState, adhocctlInServerGroup ? 1 : 0, adhocctlHandle, isAdhocctlBusy ? 1 : 0);
 					result = SCE_NET_ADHOCCTL_ERROR_BUSY;
 				}
 			}
@@ -824,6 +831,7 @@ void AbandonGroupJoin() {
 		}
 	}
 	if (groupJoinInFlight) {
+		ERROR_LOG(Log::sceNet, "RelayDiag: abandoning in-flight adhocctl group join abandoned=%d", abandonedGroupJoins + 1);
 		groupJoinInFlight = false;
 		abandonedGroupJoins++;
 	}
@@ -1232,6 +1240,7 @@ static int DoBlockingPtpSendStep(AdhocSocketRequest& req, s64& result) {
 		if (req.timeout == 0 || now - req.startTime <= req.timeout) {
 			return -1;
 		}
+		ERROR_LOG(Log::sceNet, "RelayDiag: blocking PTP send timed out id=%d lport=%u pport=%u peer=%s state=%d elapsed=%llu timeout=%u sent=%d", req.id, sock->data.ptp.lport, sock->data.ptp.pport, mac2str(&sock->data.ptp.paddr).c_str(), sock->data.ptp.state, (unsigned long long)(now - req.startTime), req.timeout, req.sent);
 		queued = SCE_NET_ADHOC_ERROR_TIMEOUT;
 	}
 	result = queued;
@@ -1298,6 +1307,11 @@ int DoBlockingPtpConnect(AdhocSocketRequest& req, s64& result, AdhocSendTargets&
 		sin.sin_port = htons(ptpsocket.pport + targetPeer.peers[0].portOffset);
 
 		ret = Transport().PtpConnect(req.id, sin, &sockerr);
+		if (ret != SOCKET_ERROR || sockerr == EISCONN) {
+			ERROR_LOG(Log::sceNet, "RelayDiag: blocking PTP connect immediate success id=%d lport=%u pport=%u peer=%s ip=%s sockerr=%d", req.id, ptpsocket.lport, ptpsocket.pport, mac2str(&ptpsocket.paddr).c_str(), ip2str(sin.sin_addr).c_str(), sockerr);
+		} else {
+			ERROR_LOG(Log::sceNet, "RelayDiag: blocking PTP connect started pending id=%d lport=%u pport=%u peer=%s ip=%s sockerr=%d", req.id, ptpsocket.lport, ptpsocket.pport, mac2str(&ptpsocket.paddr).c_str(), ip2str(sin.sin_addr).c_str(), sockerr);
+		}
 		if (sockerr != 0)
 			DEBUG_LOG(Log::sceNet, "sceNetAdhocPtpConnect[%i:%u]: connect(%i) error = %i", req.id, ptpsocket.lport, ptpsocket.id, sockerr);
 		else
@@ -1326,6 +1340,7 @@ int DoBlockingPtpConnect(AdhocSocketRequest& req, s64& result, AdhocSendTargets&
 	}
 
 	if (ret == SOCKET_ERROR && sockerr == ECONNREFUSED) {
+		ERROR_LOG(Log::sceNet, "RelayDiag: blocking PTP connect refused id=%d lport=%u pport=%u peer=%s ip=%s elapsed=%llu timeout=%u attemptCount=%d", req.id, ptpsocket.lport, ptpsocket.pport, mac2str(&ptpsocket.paddr).c_str(), ip2str(sin.sin_addr).c_str(), (unsigned long long)(CoreTiming::GetGlobalTimeUs() - req.startTime), req.timeout, sock->attemptCount);
 		ptpSetRefused(sock);
 		result = SCE_NET_ADHOC_ERROR_CONNECTION_REFUSED;
 		return 0;
@@ -1363,6 +1378,7 @@ int DoBlockingPtpConnect(AdhocSocketRequest& req, s64& result, AdhocSendTargets&
 			return -1;
 		}
 		else {
+			ERROR_LOG(Log::sceNet, "RelayDiag: blocking PTP connect timed out id=%d lport=%u pport=%u peer=%s state=%d elapsed=%llu timeout=%u sockerr=%d attemptCount=%d handle=%p", req.id, ptpsocket.lport, ptpsocket.pport, mac2str(&ptpsocket.paddr).c_str(), ptpsocket.state, (unsigned long long)(now - req.startTime), req.timeout, sockerr, sock->attemptCount, sock->postofficeHandle);
 			// Handle Workaround that force the first Connect to be blocking for issue related to lobby or high latency networks
 			if (sock->nonblocking)
 				result = SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
@@ -1405,11 +1421,16 @@ int DoBlockingPtpFlush(AdhocSocketRequest& req, s64& result) {
 		if (req.timeout == 0 || now - req.startTime <= req.timeout) {
 			return -1;
 		}
-		else
+		else {
+			ERROR_LOG(Log::sceNet, "RelayDiag: blocking PTP flush timed out id=%d lport=%u pport=%u peer=%s state=%d elapsed=%llu timeout=%u", req.id, ptpsocket.lport, ptpsocket.pport, mac2str(&ptpsocket.paddr).c_str(), ptpsocket.state, (unsigned long long)(now - req.startTime), req.timeout);
 			result = SCE_NET_ADHOC_ERROR_TIMEOUT;
+		}
 	}
 
 	if (sockerr != 0) {
+		if (sockerr != EAGAIN && sockerr != EWOULDBLOCK) {
+			ERROR_LOG(Log::sceNet, "RelayDiag: blocking PTP flush socket error id=%d lport=%u pport=%u peer=%s state=%d sockerr=%d", req.id, ptpsocket.lport, ptpsocket.pport, mac2str(&ptpsocket.paddr).c_str(), ptpsocket.state, sockerr);
+		}
 		DEBUG_LOG(Log::sceNet, "sceNetAdhocPtpFlush[%i]: Socket Error (%i)", req.id, sockerr);
 	}
 
@@ -2017,6 +2038,7 @@ int sceNetAdhocctlInit(MIPSState *mips, int stackSize, int prio, u32 productAddr
 	if (product.IsValid()) {
 		product_code = *product;
 		product.NotifyRead("NetAdhocctlInit");
+		ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl init productType=%d product=%.9s", product_code.type, (const char *)product_code.data);
 	}
 
 	adhocctlEvents.clear();
@@ -3089,6 +3111,7 @@ static u32 NetAdhocctl_Disconnect(bool fromGameMode = false) {
 		if (isAdhocctlBusy && adhocctlState != ADHOCCTL_STATE_DISCONNECTED && !adhocctlInServerGroup && adhocctlCurrentMode == ADHOCCTL_MODE_NONE) {
 			return SCE_NET_ADHOCCTL_ERROR_BUSY;
 		}
+		ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl disconnect requested fromGameMode=%d state=%d inGroup=%d busy=%d group=%.8s handle=%p", fromGameMode ? 1 : 0, adhocctlState, adhocctlInServerGroup ? 1 : 0, isAdhocctlBusy ? 1 : 0, (const char *)parameter.group_name.data, adhocctlHandle);
 		// Returns at once on a PSP, and DISCONNECT follows after about 105 ms (pspautotests net/adhoc/timing),
 		// or 650 ms after ExitGameMode (net/adhoc/pair/gamemodetiming).
 		adhocctlRequestTimeUs = CoreTiming::GetGlobalTimeUs();
@@ -3124,6 +3147,8 @@ static u32 NetAdhocctl_Disconnect(bool fromGameMode = false) {
 				adhocctlState = ADHOCCTL_STATE_DISCONNECTED;
 				const std::lock_guard<std::mutex> adhocctl_guard(adhocctlMutex);
 				killAdhocctlClient(true, adhocctl_guard);
+			} else if (status == ADHOCCTL_CALL_SUCCESS) {
+				ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl disconnect sent group=%.8s handle=%p", (const char *)parameter.group_name.data, adhocctlHandle);
 			} else if (status == ADHOCCTL_CALL_WOULDBLOCK) {
 				if (friendFinderRunning) {
 					AdhocctlRequest req = { OPCODE_DISCONNECT, {0} };
@@ -3193,6 +3218,7 @@ static u32 sceNetAdhocctlDelHandler(u32 handlerID) {
 
 int NetAdhocctl_Term() {
 	if (netAdhocctlInited) {
+		ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl term state=%d inGroup=%d busy=%d group=%.8s handle=%p", adhocctlState, adhocctlInServerGroup ? 1 : 0, isAdhocctlBusy ? 1 : 0, (const char *)parameter.group_name.data, adhocctlHandle);
 		if (adhocctlState != ADHOCCTL_STATE_DISCONNECTED || adhocctlInServerGroup) {
 			// Note: This might block current thread if the first attempt to send OPCODE_DISCONNECT to AdhocServer failed with EAGAIN error
 			if (netAdhocGameModeEntered)
@@ -3383,6 +3409,7 @@ int NetAdhocctl_Create(const char *groupName) {
 
 			// Disconnected State
 			if (adhocctlState == ADHOCCTL_STATE_DISCONNECTED && !isAdhocctlBusy) {
+				ERROR_LOG(Log::sceNet, "RelayDiag: adhocctl join group=%.8s type=%d product=%.9s handle=%p inGroup=%d friendFinder=%d", groupName ? groupName : "", product_code.type, (const char *)product_code.data, adhocctlHandle, adhocctlInServerGroup ? 1 : 0, friendFinderRunning ? 1 : 0);
 				isAdhocctlBusy = true;
 				isAdhocctlNeedLogin = true;
 
@@ -4286,6 +4313,9 @@ int NetAdhocPtp_Connect(int id, int timeout, int flag, bool allowForcedConnect) 
 
 				// Grab Peer IP
 				if (resolveMAC(&ptpsocket.paddr, (uint32_t*)&sin.sin_addr.s_addr, &finalPortOffset)) {
+					if (socket->attemptCount == 0) {
+						ERROR_LOG(Log::sceNet, "RelayDiag: PtpConnect resolved target=%s ip=%s pport=%u offset=%u id=%d lport=%u attemptCount=%d inGroup=%d", mac2str(&ptpsocket.paddr).c_str(), ip2str(sin.sin_addr).c_str(), ptpsocket.pport, finalPortOffset, id, ptpsocket.lport, socket->attemptCount, NetAdhocctl_InServerGroup() ? 1 : 0);
+					}
 					// Some games (ie. PSP2) might try to talk to it's self, not sure if they talked through WAN or LAN when using public Adhoc Server tho
 					sin.sin_port = htons(ptpsocket.pport + finalPortOffset);
 
@@ -4358,10 +4388,12 @@ int NetAdhocPtp_Connect(int id, int timeout, int flag, bool allowForcedConnect) 
 				u64 now = CoreTiming::GetGlobalTimeUsScaled();
 				if (socket->ptpConnectToNobodySince == 0) {
 					socket->ptpConnectToNobodySince = now;
+					ERROR_LOG(Log::sceNet, "RelayDiag: PtpConnect target=%s not in peer list id=%d lport=%u pport=%u state=%d inGroup=%d retry_interval=%d retry_count=%d timeout=%u flag=%d", mac2str(&ptpsocket.paddr).c_str(), id, ptpsocket.lport, ptpsocket.pport, ptpsocket.state, NetAdhocctl_InServerGroup() ? 1 : 0, socket->retry_interval, socket->retry_count, timeout, flag);
 				}
 				u64 limit = (u64)std::max(0, socket->retry_interval) * (u64)(std::max(0, socket->retry_count) + 1);
 				u64 refuseAt = socket->ptpConnectToNobodySince + limit;
 				if (now >= refuseAt) {
+					ERROR_LOG(Log::sceNet, "RelayDiag: PtpConnect target=%s nobody refused id=%d lport=%u pport=%u elapsed=%llu limit=%llu", mac2str(&ptpsocket.paddr).c_str(), id, ptpsocket.lport, ptpsocket.pport, (unsigned long long)(now - socket->ptpConnectToNobodySince), (unsigned long long)limit);
 					socket->attemptCount++;
 					ptpSetRefused(socket);
 					return hleLogDebug(Log::sceNet, SCE_NET_ADHOC_ERROR_CONNECTION_REFUSED, "nobody there, refused");
@@ -4370,8 +4402,10 @@ int NetAdhocPtp_Connect(int id, int timeout, int flag, bool allowForcedConnect) 
 					return hleLogDebug(Log::sceNet, SCE_NET_ADHOC_ERROR_WOULD_BLOCK, "nobody there yet");
 				}
 				if (timeout > 0 && (u64)timeout < refuseAt - now) {
+					ERROR_LOG(Log::sceNet, "RelayDiag: PtpConnect target=%s nobody timeout id=%d lport=%u pport=%u timeout=%u untilRefuse=%llu inGroup=%d", mac2str(&ptpsocket.paddr).c_str(), id, ptpsocket.lport, ptpsocket.pport, timeout, (unsigned long long)(refuseAt - now), NetAdhocctl_InServerGroup() ? 1 : 0);
 					return hleDelayResult(hleLogDebug(Log::sceNet, SCE_NET_ADHOC_ERROR_TIMEOUT, "nobody there, timeout"), "ptp connect", timeout);
 				}
+				ERROR_LOG(Log::sceNet, "RelayDiag: PtpConnect target=%s nobody refused id=%d lport=%u pport=%u delay=%llu limit=%llu", mac2str(&ptpsocket.paddr).c_str(), id, ptpsocket.lport, ptpsocket.pport, (unsigned long long)(refuseAt - now), (unsigned long long)limit);
 				socket->attemptCount++;
 				ptpSetRefused(socket);
 				return hleDelayResult(hleLogDebug(Log::sceNet, SCE_NET_ADHOC_ERROR_CONNECTION_REFUSED, "nobody there, refused"), "ptp connect", (int)(refuseAt - now));
