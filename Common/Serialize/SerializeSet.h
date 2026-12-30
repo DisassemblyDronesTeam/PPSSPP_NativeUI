@@ -48,8 +48,10 @@ void DoSet(PointerWrap &p, std::set<T> &x) {
 	case PointerWrap::MODE_VERIFY:
 	{
 		typename std::set<T>::iterator itr = x.begin();
-		while (number-- > 0)
-			Do(p, *itr++);
+		while (number-- > 0) {
+			T value = *itr++;
+			Do(p, value);
+		}
 	}
 	break;
 	case PointerWrap::MODE_NOOP:
