@@ -1080,6 +1080,26 @@ static bool InetWaitArgsValid(const InetWait &wait, SceUID threadID) {
 	}
 }
 
+void __NetInetFreeThreadInfo(SceUID threadID) {
+	g_inetLastErrno.erase(threadID);
+}
+
+bool __NetInetAbortThreadWait(SceUID threadID) {
+	auto it = g_inetWaits.find(threadID);
+	if (it == g_inetWaits.end()) {
+		return false;
+	}
+	u32 error = 0;
+	if (__KernelGetWaitID(threadID, WAITTYPE_NET, error) != INET_WAIT_ID || error != 0) {
+		g_inetWaits.erase(it);
+		return false;
+	}
+	g_inetWaits.erase(it);
+	SetInetErrno(ERROR_INET_EINTR, "sceNetThreadAbort", threadID);
+	__KernelResumeThreadFromWait(threadID, -1);
+	return true;
+}
+
 static void __NetInetWaitPoll(u64 userdata, int cyclesLate) {
 	const SceUID threadID = (SceUID)userdata;
 	auto it = g_inetWaits.find(threadID);

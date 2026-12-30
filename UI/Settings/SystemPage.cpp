@@ -258,6 +258,51 @@ static void BuildPSPSettingsPage(SettingsPage *page) {
 
 	page->Header("PSN and XMB");
 	page->Setting(&g_Config.bEmulatePsnConnection).Hint({I18NCat::SYSTEM, "EmulatePsnConnectionHint", "Pretends the PSP is connected to Wi-Fi and signed in to PSN, so the XMB and games can reach account and network features."});
+	page->Custom({ I18NCat::SYSTEM, "PSN online ID" }, [host](UI::ViewGroup *parent) -> UI::View * {
+		auto sy = GetI18NCategory(I18NCat::SYSTEM);
+		const std::string defaultId = EffectivePsnOnlineId();
+		UI::PopupTextInputChoice *choice = parent->Add(new UI::PopupTextInputChoice(host->PageRequesterToken(), &g_Config.sPsnOnlineId, sy->T("PSN online ID"), defaultId, 16, host->PageScreenManager()));
+		choice->SetRestriction(StringRestriction::AlphaNumDashUnderscore, 3);
+		choice->SetShadowText(defaultId);
+		choice->OnChange.Add([host](UI::EventParams &) {
+			host->RecreatePageViews();
+		});
+		return choice;
+	}).Hint({I18NCat::SYSTEM, "PsnOnlineIdHint", "Leave blank to use the Infrastructure username."});
+	page->Custom({ I18NCat::SYSTEM, "PSN account ID" }, [host](UI::ViewGroup *parent) -> UI::View * {
+		auto sy = GetI18NCategory(I18NCat::SYSTEM);
+		const std::string defaultId = EffectivePsnAccountId();
+		UI::PopupTextInputChoice *choice = parent->Add(new UI::PopupTextInputChoice(host->PageRequesterToken(), &g_Config.sPsnAccountId, sy->T("PSN account ID"), defaultId, 16, host->PageScreenManager()));
+		choice->SetRestriction(StringRestriction::AlphaNumDashUnderscore, 3);
+		choice->SetShadowText(defaultId);
+		choice->OnChange.Add([host](UI::EventParams &) {
+			host->RecreatePageViews();
+		});
+		return choice;
+	}).Hint({I18NCat::SYSTEM, "PsnAccountIdHint", "Leave blank to derive the account ID from the online ID."});
+	page->Custom({ I18NCat::SYSTEM, "PSN sign-in ID" }, [host](UI::ViewGroup *parent) -> UI::View * {
+		auto sy = GetI18NCategory(I18NCat::SYSTEM);
+		const std::string defaultId = EffectivePsnLoginId();
+		UI::PopupTextInputChoice *choice = parent->Add(new UI::PopupTextInputChoice(host->PageRequesterToken(), &g_Config.sPsnLoginId, sy->T("PSN sign-in ID"), defaultId, 64, host->PageScreenManager()));
+		choice->SetRestriction(StringRestriction::NoInvisibleFormatting, 0);
+		choice->SetShadowText(defaultId);
+		choice->OnChange.Add([host](UI::EventParams &) {
+			host->RecreatePageViews();
+		});
+		return choice;
+	}).Hint({I18NCat::SYSTEM, "PsnLoginIdHint", "Leave blank to derive the sign-in ID from the online ID."});
+	page->Custom({ I18NCat::SYSTEM, "PSN password" }, [host](UI::ViewGroup *parent) -> UI::View * {
+		auto sy = GetI18NCategory(I18NCat::SYSTEM);
+		const std::string defaultPassword = EffectivePsnPassword();
+		UI::PopupTextInputChoice *choice = parent->Add(new UI::PopupTextInputChoice(host->PageRequesterToken(), &g_Config.sPsnPassword, sy->T("PSN password"), defaultPassword, 64, host->PageScreenManager()));
+		choice->SetRestriction(StringRestriction::NoInvisibleFormatting, 0);
+		choice->SetPasswordDisplay();
+		choice->SetShadowText(defaultPassword);
+		choice->OnChange.Add([host](UI::EventParams &) {
+			host->RecreatePageViews();
+		});
+		return choice;
+	}).Hint({I18NCat::SYSTEM, "PsnPasswordHint", "Leave blank to use the default local password."});
 	page->Setting(&g_Config.bSmoothGameLaunch).Hint({I18NCat::SYSTEM, "SmoothGameLaunchHint", "Fades the XMB to black and fades into the game when launching from the XMB, instead of showing the loading screen."});
 }
 

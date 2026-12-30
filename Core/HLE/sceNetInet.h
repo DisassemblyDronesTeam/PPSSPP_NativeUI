@@ -130,6 +130,8 @@ int sceNetInetInit();
 void __NetInetInit();
 void __NetInetShutdown();
 void __NetInetDoState(PointerWrap &p, bool hasState, bool hasErrno);
+void __NetInetFreeThreadInfo(SceUID threadID);
+bool __NetInetAbortThreadWait(SceUID threadID);
 
 int NetApctl_GetState();
 

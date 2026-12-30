@@ -105,7 +105,7 @@ class PointerWrap;
 #define PSP_NETPARAM_WIFI_CONFIG        24 // int
 
 // X-Men Legends 2, and some homebrew may support up to 10 net config entries, but we currently only have 1 faked net config
-#define PSP_NETPARAM_MAX_NUMBER_DUMMY_ENTRIES   1
+#define PSP_NETPARAM_MAX_NUMBER_DUMMY_ENTRIES   10
 
 enum class UtilityDialogType {
 	NONE,
@@ -119,6 +119,7 @@ enum class UtilityDialogType {
 	NPSIGNIN,
 	HTMLVIEWER,
 	SAVEDATAERR,
+	STORECHECKOUT,
 };
 
 void __UtilityInit();

@@ -328,8 +328,10 @@ add_library(Core STATIC
 	Dialog/PSPNetconfDialog.h
 	Dialog/PSPNpSigninDialog.cpp
 	Dialog/PSPHtmlViewerDialog.cpp
+	Dialog/PSPStoreDialog.cpp
 	Dialog/PSPNpSigninDialog.h
 	Dialog/PSPHtmlViewerDialog.h
+	Dialog/PSPStoreDialog.h
 	Dialog/PSPOskDialog.cpp
 	Dialog/PSPOskDialog.h
 	Dialog/PSPOskConstants.cpp

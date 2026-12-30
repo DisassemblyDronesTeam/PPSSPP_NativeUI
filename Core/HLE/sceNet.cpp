@@ -92,6 +92,8 @@ static int apctlStateEvent = -1;
 static int actionAfterApctlMipsCall;
 static std::recursive_mutex apctlEvtMtx;
 static std::deque<ApctlArgs> apctlEvents;
+// The state a scan started from, restored when a user scan completes.
+static u32 apctlScanReturnState = PSP_NET_APCTL_STATE_DISCONNECTED;
 // Never delivered: the apctl thread waits this event's error field in microseconds before the next one. A scan
 // takes about 2.2s, and its request event comes at once (pspautotests net/inet/apscan2).
 static const u32 APCTL_EVENT_INTERNAL_WAIT = 0x1000;
@@ -686,6 +688,7 @@ void __NetApctlShutdown() {
 	}
 	apctlHandlers.clear();
 	apctlEvents.clear();
+	apctlScanReturnState = PSP_NET_APCTL_STATE_DISCONNECTED;
 }
 
 void __NetShutdown() {
@@ -738,7 +741,7 @@ void netValidateLoopMemory() {
 
 // This feels like a dubious proposition, mostly...
 void __NetDoState(PointerWrap &p) {
-	auto s = p.Section("sceNet", 1, 9);
+	auto s = p.Section("sceNet", 1, 10);
 	if (!s)
 		return;
 
@@ -805,6 +808,11 @@ void __NetDoState(PointerWrap &p) {
 		std::lock_guard<std::recursive_mutex> apctlGuard(apctlEvtMtx);
 		apctlEvents.clear();
 		apctlProdCodeAddr = 0;
+	}
+	if (s >= 10) {
+		Do(p, apctlScanReturnState);
+	} else if (p.mode == p.MODE_READ) {
+		apctlScanReturnState = PSP_NET_APCTL_STATE_DISCONNECTED;
 	}
 	__NetInetDoState(p, s >= 8, s >= 9);
 
@@ -913,14 +921,15 @@ void __NetApctlCallbacks()
 			break;
 
 		case PSP_NET_APCTL_EVENT_SCAN_COMPLETE:
-			newState = PSP_NET_APCTL_STATE_DISCONNECTED;
+			newState = apctlScanReturnState;
+			apctlScanReturnState = PSP_NET_APCTL_STATE_DISCONNECTED;
 			if (error == 0)
 				ApctlUserScanDone();
 			break;
 
 		case PSP_NET_APCTL_EVENT_SCAN_STOP:
 			// sceNetApctlScanSSID2's end.
-			newState = PSP_NET_APCTL_STATE_DISCONNECTED;
+			newState = netApctlState;
 			ApctlSsid2ScanDone();
 			break;
 
@@ -1127,7 +1136,8 @@ static int sceNetFreeThreadinfo(SceUID thid) {
 	if (!IsThreadID(thid)) {
 		return hleLogError(Log::sceNet, 0x80410104, "not a thread");
 	}
-	return hleLogError(Log::sceNet, 0, "UNIMPL");
+	__NetInetFreeThreadInfo(thid);
+	return hleLogInfo(Log::sceNet, 0);
 }
 
 // Abort a thread.
@@ -1135,7 +1145,10 @@ static int sceNetThreadAbort(SceUID thid) {
 	if (!IsThreadID(thid)) {
 		return hleLogError(Log::sceNet, 0x80410104, "not a thread");
 	}
-	return hleLogError(Log::sceNet, 0, "UNIMPL");
+	if (thid != __KernelGetCurThread() && __NetInetAbortThreadWait(thid)) {
+		__KernelReSchedule("net thread abort");
+	}
+	return hleLogInfo(Log::sceNet, 0);
 }
 
 // The console's MAC address: the configured one, or one made from the instance ID when several run.
@@ -1300,8 +1313,8 @@ void NetApctl_InitDefaultInfo() {
 	// Set dummy/fake parameters, assuming this is the currently selected Network Configuration profile
 	// FIXME: Some of these info supposed to be taken from netConfInfo
 	int validConfId = std::max(1, netApctlInfoId); // Should be: sceUtilityGetNetParamLatestID(validConfId);
-	truncate_cpy(netApctlInfo.name, sizeof(netApctlInfo.name), defaultNetConfigName + std::to_string(validConfId));
-	truncate_cpy(netApctlInfo.ssid, sizeof(netApctlInfo.ssid), defaultNetSSID);
+	truncate_cpy(netApctlInfo.name, sizeof(netApctlInfo.name), EffectiveWifiConnectionName(validConfId).c_str());
+	truncate_cpy(netApctlInfo.ssid, sizeof(netApctlInfo.ssid), EffectiveWifiSSID().c_str());
 	// Default IP Address
 	char ipstr[INET_ADDRSTRLEN] = "0.0.0.0"; // Driver 76 needs a dot formatted IP instead of a zeroed buffer
 	truncate_cpy(netApctlInfo.ip, sizeof(netApctlInfo.ip), ipstr);
@@ -1315,10 +1328,11 @@ void NetApctl_InitInfo(int confId) {
 	memset(&netApctlInfo, 0, sizeof(netApctlInfo));
 	// Set dummy/fake values, some of these (ie. IP set to Auto) probably not suppose to have valid info before connected to an AP, right?
 	// FIXME: Some of these info supposed to be taken from netConfInfo
-	truncate_cpy(netApctlInfo.name, sizeof(netApctlInfo.name), defaultNetConfigName + std::to_string(confId));
-	truncate_cpy(netApctlInfo.ssid, sizeof(netApctlInfo.ssid), defaultNetSSID);
+	const std::string ssid = EffectiveWifiSSID();
+	truncate_cpy(netApctlInfo.name, sizeof(netApctlInfo.name), EffectiveWifiConnectionName(confId).c_str());
+	truncate_cpy(netApctlInfo.ssid, sizeof(netApctlInfo.ssid), ssid.c_str());
 	memcpy(netApctlInfo.bssid, "\1\1\2\2\3\3", sizeof(netApctlInfo.bssid)); // fake AP's mac address
-	netApctlInfo.ssidLength = static_cast<unsigned int>(strlen(defaultNetSSID));
+	netApctlInfo.ssidLength = static_cast<unsigned int>(ssid.size());
 	netApctlInfo.strength = 99;
 	netApctlInfo.channel = g_Config.iWlanAdhocChannel;
 	if (netApctlInfo.channel == PSP_SYSTEMPARAM_ADHOC_CHANNEL_AUTOMATIC) netApctlInfo.channel = defaultWlanChannel;
@@ -1643,6 +1657,10 @@ static int sceNetApctlDelHandler(u32 handlerID) {
 int sceNetApctlConnect(MIPSState *mips, int confId) {
 	if (!NetWlanEnabled())
 		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_WLAN_SWITCH_OFF);
+	if (confId < 0)
+		return hleLogError(Log::sceNet, 0x80110602, "bad profile %d", confId);
+	if (confId > 9)
+		return hleLogError(Log::sceNet, SCE_ERROR_NETPARAM_BAD_NETCONF, "bad profile %d", confId);
 
 	const bool alreadyConnected = g_Config.bEmulatePsnConnection && netApctlState == PSP_NET_APCTL_STATE_GOT_IP;
 	if (netApctlState != PSP_NET_APCTL_STATE_DISCONNECTED && !alreadyConnected)
@@ -1743,7 +1761,7 @@ static const size_t APCTL_RECENTLY_SEEN_MAX = 16;
 static FakeAccessPoint ConfiguredAccessPoint() {
 	FakeAccessPoint ap{};
 	memcpy(ap.bssid, "\1\1\2\2\3\3", ETHER_ADDR_LEN);
-	truncate_cpy(ap.ssid, sizeof(ap.ssid), defaultNetSSID);
+	truncate_cpy(ap.ssid, sizeof(ap.ssid), EffectiveWifiSSID().c_str());
 	ap.channel = g_Config.iWlanAdhocChannel == PSP_SYSTEMPARAM_ADHOC_CHANNEL_AUTOMATIC ? defaultWlanChannel : g_Config.iWlanAdhocChannel;
 	return ap;
 }
@@ -1751,6 +1769,7 @@ static FakeAccessPoint ConfiguredAccessPoint() {
 static void FillScanResults(ApctlScanResults &results, const std::string &filter) {
 	static std::mt19937 random(std::random_device{}());
 	static const u8 channels[] = { 1, 6, 11 };
+	const std::string configuredSsid = EffectiveWifiSSID();
 	ApctlScanResults found;
 	if (filter.empty()) {
 		for (int i = 0; i < APCTL_FAKE_ENTRIES; i++) {
@@ -1770,7 +1789,7 @@ static void FillScanResults(ApctlScanResults &results, const std::string &filter
 		}
 		for (int i = 0; i < found.count; i++) {
 			// The configured one is added below.
-			if (strcmp(found.entries[i].ssid, defaultNetSSID) != 0) {
+			if (strcmp(found.entries[i].ssid, configuredSsid.c_str()) != 0) {
 				apctlRecentlySeen.push_back(found.entries[i]);
 			}
 		}
@@ -1784,7 +1803,7 @@ static void FillScanResults(ApctlScanResults &results, const std::string &filter
 				found.entries[found.count++] = *it;
 			}
 		}
-		if (filter == defaultNetSSID && found.count < APCTL_FAKE_ENTRIES) {
+		if (filter == configuredSsid && found.count < APCTL_FAKE_ENTRIES) {
 			// The configured one is always there.
 			found.entries[found.count++] = ConfiguredAccessPoint();
 		}
@@ -1805,6 +1824,7 @@ static void ApctlResetScans() {
 	apctlSsid2Scan.count = 0;
 	apctlSsid2Filter.clear();
 	apctlRecentlySeen.clear();
+	apctlScanReturnState = PSP_NET_APCTL_STATE_DISCONNECTED;
 }
 
 static void ApctlUserScanDone() {
@@ -1833,11 +1853,12 @@ static int NetApctl_ScanUser() {
 	// pspautotests net/inet/offline
 	if (ApctlScanning(PSP_NET_APCTL_EVENT_SCAN_COMPLETE))
 		return hleLogError(Log::sceNet, 0x80410A80, "already scanning");
-	// Scan probably only works when not in connected state, right?
-	if (netApctlState != PSP_NET_APCTL_STATE_DISCONNECTED)
+	const bool emulatedConnected = g_Config.bEmulatePsnConnection && netApctlState == PSP_NET_APCTL_STATE_GOT_IP;
+	if (netApctlState != PSP_NET_APCTL_STATE_DISCONNECTED && !emulatedConnected)
 		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_NOT_DISCONNECTED);
 
-	__UpdateApctlHandlers(0, PSP_NET_APCTL_STATE_SCANNING, PSP_NET_APCTL_EVENT_SCAN_REQUEST, 0);
+	apctlScanReturnState = netApctlState;
+	__UpdateApctlHandlers(netApctlState, PSP_NET_APCTL_STATE_SCANNING, PSP_NET_APCTL_EVENT_SCAN_REQUEST, 0);
 	return hleLogInfo(Log::sceNet, 0);
 }
 
@@ -1866,7 +1887,7 @@ static int sceNetApctlScanSSID2(u32 ssidAddr) {
 	apctlSsid2Scan.count = 0;
 	// SCAN_STOP without a state change. A ScanUser called meanwhile waits for it.
 	__UpdateApctlHandlers(0, 0, APCTL_EVENT_INTERNAL_WAIT, APCTL_SCAN_US);
-	__UpdateApctlHandlers(0, 0, PSP_NET_APCTL_EVENT_SCAN_STOP, 0);
+	__UpdateApctlHandlers(netApctlState, netApctlState, PSP_NET_APCTL_EVENT_SCAN_STOP, 0);
 	return hleLogInfo(Log::sceNet, 0);
 }
 
@@ -1974,27 +1995,23 @@ static int sceNetApctlGetBSSDescEntry2(int entryId, int infoId, u32 resultAddr) 
 }
 
 static int sceNetApctlAddInternalHandler(u32 handlerPtr, u32 handlerArg) {
-	ERROR_LOG(Log::sceNet, "UNIMPL %s(%08x, %08x)", __FUNCTION__, handlerPtr, handlerArg);
 	// This seems to be a 2nd kind of handler
-	return NetApctl_AddHandler(handlerPtr, handlerArg);
+	return hleLogDebug(Log::sceNet, NetApctl_AddHandler(handlerPtr, handlerArg));
 }
 
 static int sceNetApctlDelInternalHandler(u32 handlerID) {
-	ERROR_LOG(Log::sceNet, "UNIMPL %s(%i)", __FUNCTION__, handlerID);
 	// This seems to be a 2nd kind of handler
-	return NetApctl_DelHandler(handlerID);
+	return hleLogDebug(Log::sceNet, NetApctl_DelHandler(handlerID));
 }
 
 static int sceNetApctlAddInternal03Handler(u32 handlerPtr, u32 handlerArg) {
-	ERROR_LOG(Log::sceNet, "UNIMPL %s(%08x, %08x)", __FUNCTION__, handlerPtr, handlerArg);
 	// This seems to be a 3rd kind of handler. The game handler limit doesn't apply.
-	return NetApctl_AddHandler(handlerPtr, handlerArg);
+	return hleLogDebug(Log::sceNet, NetApctl_AddHandler(handlerPtr, handlerArg));
 }
 
 static int sceNetApctlDelInternal03Handler(u32 handlerID) {
-	ERROR_LOG(Log::sceNet, "UNIMPL %s(%i)", __FUNCTION__, handlerID);
 	// This seems to be a 3rd kind of handler
-	return NetApctl_DelHandler(handlerID);
+	return hleLogDebug(Log::sceNet, NetApctl_DelHandler(handlerID));
 }
 
 // Allocates (or recovers after a savestate load) a persistent guest buffer under a known tag.
@@ -2039,7 +2056,7 @@ static int sceNetApctl_lib2_69745F0A(u32 outPtr) {
 	if (netApctlInfo.name[0] != '\0') {
 		truncate_cpy(name, sizeof(name), netApctlInfo.name);
 	} else {
-		const std::string fallback = defaultNetConfigName + std::to_string(std::max(1, netApctlInfoId));
+		const std::string fallback = EffectiveWifiConnectionName(std::max(1, netApctlInfoId));
 		truncate_cpy(name, sizeof(name), fallback.c_str());
 	}
 	Memory::MemcpyUnchecked(profileNameAddr, name, APCTL_PROFILENAME_MAXLEN);
@@ -2050,7 +2067,6 @@ static int sceNetApctl_lib2_69745F0A(u32 outPtr) {
 }
 
 static int sceNetApctl_lib2_4C19731F(MIPSState *mips, int code, u32 pInfoAddr) {
-	ERROR_LOG(Log::sceNet, "UNIMPL %s(%i, %08x)", __FUNCTION__, code, pInfoAddr);
 	// Simple forward, don't need to use hleCall
 	return sceNetApctlGetInfo(mips, code, pInfoAddr);
 }
@@ -2060,17 +2076,14 @@ static int sceNetApctlScan() {
 }
 
 static int sceNetApctlGetBSSDescIDList(u32 sizeAddr, u32 bufAddr) {
-	ERROR_LOG(Log::sceNet, "UNIMPL %s(%08x, %08x)", __FUNCTION__, sizeAddr, bufAddr);
 	return sceNetApctlGetBSSDescIDListUser(sizeAddr, bufAddr);
 }
 
 static int sceNetApctlGetBSSDescEntry(int entryId, int infoId, u32 resultAddr) {
-	ERROR_LOG(Log::sceNet, "UNIMPL %s(%i, %i, %08x)", __FUNCTION__, entryId, infoId, resultAddr);
 	return sceNetApctlGetBSSDescEntryUser(entryId, infoId, resultAddr);
 }
 
 static int sceNetApctl_lib2_C20A144C(MIPSState *mips, int connIndex, u32 ps3MacAddressPtr) {
-	ERROR_LOG(Log::sceNet, "UNIMPL %s(%i, %08x)", __FUNCTION__, connIndex, ps3MacAddressPtr);
 	// Simple forward, don't need to use hleCall
 	return sceNetApctlConnect(mips, connIndex);
 }

@@ -20,6 +20,7 @@
 #include <string>
 
 #include "Core/Dialog/PSPDialog.h"
+#include "Core/Dialog/PSPStoreDialog.h"
 #include "Core/MemMap.h"
 
 // Stands in for the PSP's web browser: shows the URL the game wants to open and offers to open it in
@@ -58,4 +59,5 @@ private:
 	std::string url_;
 	u32 workMemory_ = 0;
 	bool started_ = false;
+	LocalStoreView localStore_;
 };

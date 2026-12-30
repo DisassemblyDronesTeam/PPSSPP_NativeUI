@@ -2,6 +2,7 @@
 #include <deque>
 #include <algorithm>
 #include <iterator>
+#include <set>
 #include <vector>
 #include "Core/HLE/sceReg.h"
 #include "Core/HLE/HLE.h"
@@ -12,6 +13,7 @@
 #include "Core/HLE/sceNp.h"
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeMap.h"
+#include "Common/Serialize/SerializeSet.h"
 #include "Common/StringUtils.h"
 #include "Core/Config.h"
 #include "Core/ConfigSettings.h"
@@ -138,6 +140,9 @@ struct OverlayValue {
 	}
 };
 static std::map<std::string, std::map<std::string, OverlayValue>> g_overlay;
+// Categories removed by sceRegRemoveCategory. They stay hidden for the session so the static tree
+// does not bring them back when it is merged again.
+static std::set<std::string> g_removedCategories;
 
 // Merged view of a category: static dump entries overridden by g_overlay entries. Cached per
 // path; invalidated whenever the overlay changes. strValue pointers point into strStorage.
@@ -147,6 +152,7 @@ struct MergedCategory {
 };
 static std::map<std::string, MergedCategory> g_mergedCache;
 static bool g_emulatedPsnCacheState = false;
+static bool g_regConfigDirty = false;
 
 static void InvalidateMergedCache() {
 	g_mergedCache.clear();
@@ -157,6 +163,51 @@ static void RefreshEmulatedPsnCache() {
 		g_emulatedPsnCacheState = g_Config.bEmulatePsnConnection;
 		InvalidateMergedCache();
 	}
+}
+
+static std::string NormalizeRegPath(std::string_view path) {
+	while (!path.empty() && path.front() == '/') {
+		path.remove_prefix(1);
+	}
+	while (!path.empty() && path.back() == '/') {
+		path.remove_suffix(1);
+	}
+	return std::string(path);
+}
+
+static std::string JoinRegPath(const std::string &parent, std::string_view name) {
+	if (parent.empty()) {
+		return std::string(name);
+	}
+	return parent + "/" + std::string(name);
+}
+
+static bool IsCategoryRemoved(const std::string &path) {
+	if (path.empty() || g_removedCategories.empty()) {
+		return false;
+	}
+	if (g_removedCategories.find(path) != g_removedCategories.end()) {
+		return true;
+	}
+	size_t slash = path.rfind('/');
+	while (slash != std::string::npos) {
+		if (g_removedCategories.find(path.substr(0, slash)) != g_removedCategories.end()) {
+			return true;
+		}
+		if (slash == 0) {
+			break;
+		}
+		slash = path.rfind('/', slash - 1);
+	}
+	return false;
+}
+
+static void FlushRegConfig() {
+	if (!g_regConfigDirty) {
+		return;
+	}
+	g_regConfigDirty = false;
+	g_Config.Save("sceReg");
 }
 
 // TODO: /DATA/FONT/PROPERTY could just be generated from our fontRegistry in sceFont.cpp.
@@ -901,24 +952,8 @@ static const KeyValue tree_CONFIG_NETWORK_INFRASTRUCTURE_0[] = {
 	{ "wifisvc_config", ValueType::INT, "", (int)0x0 },  // decimal: 0
 };
 
-// The host-backed profile advertised by sceUtilityCheckNetParam(1).
-// Keep the firmware's profile 0 template separate from this connection.
-static const std::vector<KeyValue> hostNetworkProfile = []() {
-	std::vector<KeyValue> profile(std::begin(tree_CONFIG_NETWORK_INFRASTRUCTURE_0), std::end(tree_CONFIG_NETWORK_INFRASTRUCTURE_0));
-	static const std::string name = std::string(defaultNetConfigName) + "1";
-	for (auto &kv : profile) {
-		if (kv.name == "cnf_name") {
-			kv.strValue = name.c_str();
-			kv.intValue = (int)name.size() + 1;
-		} else if (kv.name == "ssid") {
-			kv.strValue = defaultNetSSID;
-			kv.intValue = (int)strlen(defaultNetSSID) + 1;
-		}
-	}
-	return profile;
-}();
-
 // Dump of /CONFIG/NETWORK/INFRASTRUCTURE
+// Profile 1 is the host-backed connection; its cnf_name and ssid are filled in from the config.
 static const KeyValue tree_CONFIG_NETWORK_INFRASTRUCTURE[] = {
 	{ "latest_id", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "eap_md5", ValueType::INT, "", (int)0x0 },  // decimal: 0
@@ -926,7 +961,7 @@ static const KeyValue tree_CONFIG_NETWORK_INFRASTRUCTURE[] = {
 	{ "wifisvc_setting", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "btdun_warnings_check", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "0", ValueType::DIR, "", ARRAY_SIZE(tree_CONFIG_NETWORK_INFRASTRUCTURE_0), tree_CONFIG_NETWORK_INFRASTRUCTURE_0 },
-	{ "1", ValueType::DIR, "", (int)hostNetworkProfile.size(), hostNetworkProfile.data() },
+	{ "1", ValueType::DIR, "", ARRAY_SIZE(tree_CONFIG_NETWORK_INFRASTRUCTURE_0), tree_CONFIG_NETWORK_INFRASTRUCTURE_0 },
 };
 
 // Dump of /CONFIG/NETWORK/GO_MESSENGER
@@ -1086,14 +1121,18 @@ void __RegInit() {
 	g_handleGen = 1337;
 	g_openCategories.clear();
 	g_overlay.clear();
+	g_removedCategories.clear();
+	g_regConfigDirty = false;
 	g_emulatedPsnCacheState = g_Config.bEmulatePsnConnection;
 	InvalidateMergedCache();
 }
 
 void __RegShutdown() {
+	FlushRegConfig();
 	g_openCategories.clear();
 	g_openRegistryCount = 0;
 	g_overlay.clear();
+	g_removedCategories.clear();
 	g_emulatedPsnCacheState = g_Config.bEmulatePsnConnection;
 	InvalidateMergedCache();
 }
@@ -1274,29 +1313,144 @@ static void ApplyEmulatedPsnValues(const std::string &path, MergedCategory &merg
 		if (!overridden("flags")) {
 			SetEmulatedInt(merged, "flags", 1);
 		}
-		if (!overridden("account_id")) {
-			SetEmulatedBin(merged, "account_id", NpEmulatedAccountId());
-		}
-		if (!overridden("login_id")) {
-			SetEmulatedString(merged, "login_id", NpEmulatedLoginId());
-		}
-		if (!overridden("password")) {
-			SetEmulatedString(merged, "password", NpEmulatedPassword());
-		}
 	} else if (path == "CONFIG/NP") {
-		if (!overridden("account_id")) {
-			SetEmulatedBin(merged, "account_id", NpEmulatedAccountId());
-		}
-		if (!overridden("login_id")) {
-			SetEmulatedString(merged, "login_id", NpEmulatedLoginId());
-		}
-		if (!overridden("password")) {
-			SetEmulatedString(merged, "password", NpEmulatedPassword());
-		}
 		if (!overridden("auto_sign_in_enable")) {
 			SetEmulatedInt(merged, "auto_sign_in_enable", 1);
 		}
 	}
+}
+
+// PSN identity keys reflect the effective config values while PSN emulation is on, and the local
+// Wi-Fi profile keys always reflect the config values. Writes to these keys update the config
+// override fields directly instead of the overlay, so they persist with the config.
+static void ApplyLocalIdentityValues(const std::string &path, MergedCategory &merged) {
+	if (path == "CONFIG/NP" || path == "CONFIG/PREMO") {
+		if (!g_Config.bEmulatePsnConnection) {
+			return;
+		}
+		SetEmulatedBin(merged, "account_id", NpEmulatedAccountId());
+		SetEmulatedString(merged, "login_id", NpEmulatedLoginId());
+		SetEmulatedString(merged, "password", NpEmulatedPassword());
+	} else if (path == "CONFIG/NETWORK/INFRASTRUCTURE/1") {
+		SetEmulatedString(merged, "cnf_name", EffectiveWifiConnectionName(1));
+		SetEmulatedString(merged, "ssid", EffectiveWifiSSID());
+	}
+}
+
+enum class IdentityKeyKind {
+	NONE,
+	PSN_ACCOUNT_ID,
+	PSN_LOGIN_ID,
+	PSN_PASSWORD,
+	WIFI_NAME,
+	WIFI_SSID,
+};
+
+static IdentityKeyKind GetIdentityKeyKind(const std::string &path, const char *name) {
+	if (path == "CONFIG/NP" || path == "CONFIG/PREMO") {
+		if (!g_Config.bEmulatePsnConnection) {
+			return IdentityKeyKind::NONE;
+		}
+		if (equals(name, "account_id")) {
+			return IdentityKeyKind::PSN_ACCOUNT_ID;
+		}
+		if (equals(name, "login_id")) {
+			return IdentityKeyKind::PSN_LOGIN_ID;
+		}
+		if (equals(name, "password")) {
+			return IdentityKeyKind::PSN_PASSWORD;
+		}
+	} else if (path == "CONFIG/NETWORK/INFRASTRUCTURE/1") {
+		if (equals(name, "cnf_name")) {
+			return IdentityKeyKind::WIFI_NAME;
+		}
+		if (equals(name, "ssid")) {
+			return IdentityKeyKind::WIFI_SSID;
+		}
+	}
+	return IdentityKeyKind::NONE;
+}
+
+static std::string DerivedPsnAccountId() {
+	std::string id = EffectivePsnOnlineId();
+	id.resize(16, '0');
+	return id;
+}
+
+static std::string DerivedPsnLoginId() {
+	return EffectivePsnOnlineId() + "@ppsspp.local";
+}
+
+static bool ParsePsnAccountId(const std::string &raw, std::string *out) {
+	size_t length = raw.find('\0');
+	if (length == std::string::npos) {
+		length = raw.size();
+	}
+	if (length == 0) {
+		out->clear();
+		return true;
+	}
+	if (length > 16) {
+		return false;
+	}
+	for (size_t i = 0; i < length; i++) {
+		const unsigned char c = (unsigned char)raw[i];
+		if (c < 0x20 || c > 0x7E) {
+			return false;
+		}
+	}
+	*out = raw.substr(0, length);
+	return true;
+}
+
+static bool SetIdentityConfigOverride(IdentityKeyKind kind, const OverlayValue &value, bool *changed) {
+	std::string newValue;
+	if (value.type == ValueType::STR) {
+		newValue = value.str;
+		if (!newValue.empty() && newValue.back() == '\0') {
+			newValue.pop_back();
+		}
+	} else if (kind == IdentityKeyKind::PSN_ACCOUNT_ID && value.type == ValueType::BIN) {
+		if (!ParsePsnAccountId(value.str, &newValue)) {
+			return false;
+		}
+	} else {
+		return false;
+	}
+
+	std::string *target = nullptr;
+	std::string derived;
+	switch (kind) {
+	case IdentityKeyKind::PSN_ACCOUNT_ID:
+		target = &g_Config.sPsnAccountId;
+		derived = DerivedPsnAccountId();
+		break;
+	case IdentityKeyKind::PSN_LOGIN_ID:
+		target = &g_Config.sPsnLoginId;
+		derived = DerivedPsnLoginId();
+		break;
+	case IdentityKeyKind::PSN_PASSWORD:
+		target = &g_Config.sPsnPassword;
+		derived = "ppsspp";
+		break;
+	case IdentityKeyKind::WIFI_NAME:
+		target = &g_Config.sWifiConnectionName;
+		derived = std::string(defaultNetConfigName) + "1";
+		break;
+	case IdentityKeyKind::WIFI_SSID:
+		target = &g_Config.sWifiSSID;
+		derived = defaultNetSSID;
+		break;
+	default:
+		return false;
+	}
+
+	const std::string newOverride = newValue == derived ? "" : newValue;
+	if (*target != newOverride) {
+		*target = newOverride;
+		*changed = true;
+	}
+	return true;
 }
 
 // Merges the static dump entries for path with the overlay entries written by the guest.
@@ -1306,6 +1460,7 @@ static const MergedCategory &GetMergedCategory(const std::string &path) {
 	if (cached != g_mergedCache.end()) {
 		ApplyConfigValues(cached->second);
 		ApplyEmulatedPsnValues(path, cached->second);
+		ApplyLocalIdentityValues(path, cached->second);
 		return cached->second;
 	}
 
@@ -1346,13 +1501,22 @@ static const MergedCategory &GetMergedCategory(const std::string &path) {
 		}
 	}
 
+	merged.keyvals.erase(std::remove_if(merged.keyvals.begin(), merged.keyvals.end(), [&](const KeyValue &kv) {
+		return kv.type == ValueType::DIR && IsCategoryRemoved(JoinRegPath(path, kv.name));
+	}), merged.keyvals.end());
+
 	ApplyConfigValues(merged);
 	ApplyEmulatedPsnValues(path, merged);
+	ApplyLocalIdentityValues(path, merged);
 	return merged;
 }
 
 static const KeyValue *LookupCategory(std::string_view path, int *count) {
-	path = StripPrefix("/", path);
+	const std::string normalizedPath = NormalizeRegPath(path);
+	if (IsCategoryRemoved(normalizedPath)) {
+		return nullptr;
+	}
+	path = normalizedPath;
 	std::vector<std::string_view> parts;
 	SplitString(path, '/', parts);
 
@@ -1429,13 +1593,15 @@ void RegSetGoMessengerString(const char *name, const std::string &value) {
 }
 
 void __RegDoState(PointerWrap &p) {
-	auto s = p.Section("sceReg", 0, 4);
+	auto s = p.Section("sceReg", 0, 5);
 	if (!s) {
 		if (p.mode == PointerWrap::MODE_READ) {
 			// Like below, older states keep the values written this session.
 			std::map<std::string, std::map<std::string, OverlayValue>> overlay = std::move(g_overlay);
+			std::set<std::string> removedCategories = std::move(g_removedCategories);
 			__RegInit();
 			g_overlay = std::move(overlay);
+			g_removedCategories = std::move(removedCategories);
 		}
 		return;
 	}
@@ -1460,6 +1626,9 @@ void __RegDoState(PointerWrap &p) {
 	// session's, most likely written by the same plugin at boot.
 	if (s >= 4) {
 		Do(p, g_overlay);
+	}
+	if (s >= 5) {
+		Do(p, g_removedCategories);
 	}
 	if (p.mode == PointerWrap::MODE_READ) {
 		InvalidateMergedCache();
@@ -1490,6 +1659,7 @@ int sceRegCloseRegistry(int regHandle) {
 		g_openRegistryCount--;
 	}
 	if (g_openRegistryCount == 0) {
+		FlushRegConfig();
 		g_openCategories.clear();
 	}
 	return hleLogDebug(Log::sceReg, 0);
@@ -1499,7 +1669,7 @@ int sceRegFlushRegistry(int regHandle) {
 	if (regHandle != 0) {
 		return hleLogError(Log::sceReg, SCE_REG_ERROR_REGISTRY_NOT_FOUND);
 	}
-	// For us this is a no-op.
+	FlushRegConfig();
 	return hleLogDebug(Log::sceReg, 0);
 }
 
@@ -1556,12 +1726,41 @@ int sceRegCloseCategory(int regHandle) {
 }
 
 int sceRegRemoveCategory(int regHandle, const char *name) {
-	return hleLogError(Log::sceReg, 0, "UNIMPL");
+	if (regHandle != 0) {
+		return hleLogError(Log::sceReg, SCE_REG_ERROR_REGISTRY_NOT_FOUND);
+	}
+	if (!name) {
+		return hleLogError(Log::sceReg, SCE_REG_ERROR_INVALID_NAME);
+	}
+	const std::string path = NormalizeRegPath(name);
+	if (path.empty()) {
+		return hleLogError(Log::sceReg, SCE_REG_ERROR_INVALID_PATH);
+	}
+	const std::string prefix = path + "/";
+	for (auto it = g_overlay.begin(); it != g_overlay.end();) {
+		if (it->first == path || it->first.compare(0, prefix.size(), prefix) == 0) {
+			it = g_overlay.erase(it);
+		} else {
+			++it;
+		}
+	}
+	for (auto it = g_openCategories.begin(); it != g_openCategories.end();) {
+		const std::string openPath = NormalizeRegPath(it->second.path);
+		if (openPath == path || openPath.compare(0, prefix.size(), prefix) == 0) {
+			it = g_openCategories.erase(it);
+		} else {
+			++it;
+		}
+	}
+	g_removedCategories.insert(path);
+	InvalidateMergedCache();
+	return hleLogInfo(Log::sceReg, 0, "remove %s", path.c_str());
 }
 
 // Not very interesting, called after writes.
 int sceRegFlushCategory(int regHandle) {
-	return hleLogDebug(Log::sceReg, 0, "UNIMPL");
+	FlushRegConfig();
+	return hleLogDebug(Log::sceReg, 0);
 }
 
 // Key level
@@ -1799,10 +1998,8 @@ int sceRegSetKeyValue(int catHandle, const char *name, u32 bufAddr, u32 size) {
 		return hleLogError(Log::sceReg, 0, "Not an open category");
 	}
 
-	std::string path = iter->second.path;
-	if (!path.empty() && path.front() == '/') {
-		path.erase(path.begin());
-	}
+	const std::string path = NormalizeRegPath(iter->second.path);
+	const IdentityKeyKind identityKind = GetIdentityKeyKind(path, name);
 
 	// A value keeps the type of its key (from sceRegCreateKey or the static dump). The VSH's
 	// registry upgrade rewrites BIN keys like /CONFIG/NP/account_id, and reports the settings as
@@ -1846,6 +2043,7 @@ int sceRegSetKeyValue(int catHandle, const char *name, u32 bufAddr, u32 size) {
 		value.intValue = (int)Memory::ReadUnchecked_U32(bufAddr);
 		if (configRef) {
 			configRef->SetIntValue(value.intValue);
+			g_regConfigDirty = true;
 		}
 
 		g_overlay[path][name] = value;
@@ -1863,11 +2061,39 @@ int sceRegSetKeyValue(int catHandle, const char *name, u32 bufAddr, u32 size) {
 			value.str.assign(str, size);
 		}
 		value.intValue = (int)value.str.size();
+		if (identityKind != IdentityKeyKind::NONE) {
+			bool changed = false;
+			if (SetIdentityConfigOverride(identityKind, value, &changed)) {
+				auto overlayIter = g_overlay.find(path);
+				if (overlayIter != g_overlay.end()) {
+					for (auto it = overlayIter->second.begin(); it != overlayIter->second.end();) {
+						if (equals(it->first, name)) {
+							it = overlayIter->second.erase(it);
+						} else {
+							++it;
+						}
+					}
+					if (overlayIter->second.empty()) {
+						g_overlay.erase(overlayIter);
+					}
+				}
+				if (changed) {
+					g_regConfigDirty = true;
+				}
+				InvalidateMergedCache();
+				if (type == ValueType::STR) {
+					return hleLogInfo(Log::sceReg, 0, "set %s/%s to '%.*s'", path.c_str(), name, (int)value.str.size(), value.str.c_str());
+				}
+				return hleLogInfo(Log::sceReg, 0, "set %s/%s to binary data of size %d", path.c_str(), name, (int)value.str.size());
+			}
+		}
 		if (configRef && type == ValueType::STR) {
 			// Up to the terminator, if the guest included one.
 			configRef->SetStringValue(std::string_view(value.str.c_str()));
+			g_regConfigDirty = true;
 		} else if (configRef && type == ValueType::BIN && IsPrintableBin(value.str)) {
 			configRef->SetStringValue(value.str);
+			g_regConfigDirty = true;
 		}
 		g_overlay[path][name] = value;
 		InvalidateMergedCache();
@@ -1911,15 +2137,25 @@ int sceRegCreateKey(int catHandle, const char *name, int type, u32 size) {
 		return hleLogError(Log::sceReg, -1, "bad type %d", type);
 	}
 
-	std::string path = iter->second.path;
-	if (!path.empty() && path.front() == '/') {
-		path.erase(path.begin());
-	}
+	const std::string path = NormalizeRegPath(iter->second.path);
 
 	// Creating a key that already exists fails, whatever its type, and leaves the key alone.
 	for (const auto &kv : GetMergedCategory(path).keyvals) {
 		if (equals(kv.name, name)) {
 			return hleLogDebug(Log::sceReg, SCE_REG_ERROR_KEY_ALREADY_EXISTS, "%s/%s already exists", path.c_str(), name);
+		}
+	}
+
+	if (value.type == ValueType::DIR) {
+		const std::string childPath = JoinRegPath(path, name);
+		const std::string childPrefix = childPath + "/";
+		g_removedCategories.erase(childPath);
+		for (auto it = g_removedCategories.begin(); it != g_removedCategories.end();) {
+			if (it->compare(0, childPrefix.size(), childPrefix) == 0) {
+				it = g_removedCategories.erase(it);
+			} else {
+				++it;
+			}
 		}
 	}
 
@@ -1992,7 +2228,7 @@ const HLEFunction sceReg[] = {
 	{ 0x2D211135, &WrapI_IUI<sceRegGetKeys>, "sceRegGetKeys", 'i', "ipi" },
 	{ 0xC5768D02, &WrapI_ICUU<sceRegGetKeyInfoByName>, "sceRegGetKeyInfoByName", 'i', "isxx" },
 	{ 0x30BE0259, &WrapI_ICUU<sceRegGetKeyValueByName>, "sceRegGetKeyValueByName", 'i', "isxx" },
-	{ 0x4CA16893, &WrapI_IC<sceRegRemoveCategory>, "sceRegRemoveCategory", 'i', "i" },
+	{ 0x4CA16893, &WrapI_IC<sceRegRemoveCategory>, "sceRegRemoveCategory", 'i', "is" },
 	{ 0x3615BC87, &WrapI_II<sceRegRemoveKey>, "sceRegRemoveKey", 'i', "ii" },
 	{ 0x9B25EDF1, nullptr, "sceRegExit", 'i', "i" },
 	{ 0xBE8C1263, &WrapI_IU<sceRegGetCategoryNumAtRoot>, "sceRegGetCategoryNumAtRoot", 'i', "ii" },

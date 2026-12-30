@@ -56,6 +56,7 @@
 #include "Core/Dialog/PSPSaveDialog.h"
 #include "Core/Dialog/PSPMsgDialog.h"
 #include "Core/Dialog/PSPHtmlViewerDialog.h"
+#include "Core/Dialog/PSPStoreDialog.h"
 #include "Core/Dialog/PSPPlaceholderDialog.h"
 #include "Core/Dialog/PSPOskDialog.h"
 #include "Core/Dialog/PSPGamedataInstallDialog.h"
@@ -362,6 +363,7 @@ static PSPGamedataInstallDialog *gamedataInstallDialog;
 static PSPNpSigninDialog *npSigninDialog;
 static PSPPlaceholderDialog *gameSharingDialog;
 static PSPPlaceholderDialog *savedataErrDialog;
+static PSPStoreDialog *storeDialog;
 // Not one of the dialogs above: it has its own state on a PSP, and doesn't count as the current dialog.
 static PSPHtmlViewerDialog *htmlViewerDialog;
 
@@ -442,6 +444,8 @@ static PSPDialog *CurrentDialog(UtilityDialogType type) {
 		return htmlViewerDialog;
 	case UtilityDialogType::SAVEDATAERR:
 		return savedataErrDialog;
+	case UtilityDialogType::STORECHECKOUT:
+		return storeDialog;
 	}
 	return nullptr;
 }
@@ -565,6 +569,7 @@ void __UtilityInit() {
 	npSigninDialog = new PSPNpSigninDialog(UtilityDialogType::NPSIGNIN);
 	gameSharingDialog = new PSPPlaceholderDialog(UtilityDialogType::GAMESHARING);
 	savedataErrDialog = new PSPPlaceholderDialog(UtilityDialogType::SAVEDATAERR);
+	storeDialog = new PSPStoreDialog(UtilityDialogType::STORECHECKOUT);
 	htmlViewerDialog = new PSPHtmlViewerDialog(UtilityDialogType::HTMLVIEWER);
 
 	currentDialogType = UtilityDialogType::NONE;
@@ -578,7 +583,7 @@ void __UtilityInit() {
 }
 
 void __UtilityDoState(PointerWrap &p) {
-	auto s = p.Section("sceUtility", 1, 10);
+	auto s = p.Section("sceUtility", 1, 11);
 	if (!s) {
 		return;
 	}
@@ -668,6 +673,11 @@ void __UtilityDoState(PointerWrap &p) {
 	} else if (p.mode == PointerWrap::MODE_READ) {
 		savedataErrDialog->ResetState();
 	}
+	if (s >= 11) {
+		storeDialog->DoState(p);
+	} else if (p.mode == PointerWrap::MODE_READ) {
+		storeDialog->ResetState();
+	}
 
 	if (!hasAccessThread && accessThread) {
 		accessThread->Forget();
@@ -694,6 +704,7 @@ void __UtilityShutdown() {
 	gameSharingDialog->Shutdown(true);
 	savedataErrDialog->Shutdown(true);
 	htmlViewerDialog->Shutdown(true);
+	storeDialog->Shutdown(true);
 
 	if (accessThread) {
 		// Don't need to free it during shutdown, may have already been freed.
@@ -715,6 +726,7 @@ void __UtilityShutdown() {
 	delete npSigninDialog;
 	delete gameSharingDialog;
 	delete savedataErrDialog;
+	delete storeDialog;
 	delete htmlViewerDialog;
 }
 
@@ -1236,11 +1248,7 @@ static int sceUtilitySetAuthKey(const char *value) {
 */
 static int sceUtilityCheckNetParam(int id)
 {
-	bool available = (id >= 0 && id <= 24);
-	// We only have 1 faked net config entry
-	if (id > PSP_NETPARAM_MAX_NUMBER_DUMMY_ENTRIES) {
-		available = false;
-	}
+	bool available = (id >= 0 && id <= PSP_NETPARAM_MAX_NUMBER_DUMMY_ENTRIES);
 	int ret = available ? 0 : SCE_ERROR_NETPARAM_BAD_NETCONF;
 	return hleLogDebugOrError(Log::sceUtility, ret);
 }
@@ -1265,8 +1273,8 @@ static int sceUtilityGetNetParam(int id, int param, u32 dataAddr) {
 	}
 
 	// TODO: Replace the temporary netApctlInfo with netConfInfo, since some of netApctlInfo contents supposed to be taken from netConfInfo during ApctlInit, while sceUtilityGetNetParam can be used before Apctl Initialized
-	char name[APCTL_PROFILENAME_MAXLEN];
-	truncate_cpy(name, sizeof(name), defaultNetConfigName + std::to_string(id == 0 ? netParamLatestId:id));
+	char name[APCTL_PROFILENAME_MAXLEN] = {};
+	truncate_cpy(name, sizeof(name), EffectiveWifiConnectionName(id == 0 ? netParamLatestId : id).c_str());
 	char dummyWEPKey[6] = "XXXXX"; // WEP 64-bit = 10 hex digits key or 5-digit ASCII equivalent
 	char dummyUserPass[256] = "PPSSPP"; // FIXME: Username / Password max length = 255 chars?
 	char dummyWPAKey[64] = "XXXXXXXX"; // FIXME: WPA 256-bit = 64 hex digits key or 8 to 63-chars ASCII passphrases?
@@ -1278,11 +1286,15 @@ static int sceUtilityGetNetParam(int id, int param, u32 dataAddr) {
 		NotifyMemInfo(MemBlockFlags::WRITE, dataAddr, APCTL_PROFILENAME_MAXLEN, "UtilityGetNetParam");
 		break;
 	case PSP_NETPARAM_SSID:
+	{
 		if (!Memory::IsValidRange(dataAddr, APCTL_SSID_MAXLEN))
 			return hleLogError(Log::sceNet, -1, "invalid arg");
-		Memory::MemcpyUnchecked(dataAddr, netApctlInfo.ssid, APCTL_SSID_MAXLEN);
+		char ssid[APCTL_SSID_MAXLEN] = {};
+		truncate_cpy(ssid, sizeof(ssid), EffectiveWifiSSID().c_str());
+		Memory::MemcpyUnchecked(dataAddr, ssid, APCTL_SSID_MAXLEN);
 		NotifyMemInfo(MemBlockFlags::WRITE, dataAddr, APCTL_SSID_MAXLEN, "UtilityGetNetParam");
 		break;
+	}
 	case PSP_NETPARAM_SECURE:
 		// 0 is no security.
 		// 1 is WEP (64-bit).
@@ -1763,19 +1775,38 @@ static void sceUtilityInstallInitStart(u32 unknown) {
 }
 
 static int sceUtilityStoreCheckoutShutdownStart() {
-	return hleLogError(Log::sceUtility, 0, "UNIMPL");
+	if (currentDialogType != UtilityDialogType::STORECHECKOUT) {
+		return hleLogDebug(Log::sceUtility, SCE_ERROR_UTILITY_WRONG_TYPE, "wrong dialog type");
+	}
+
+	DeactivateDialog();
+	return hleLogDebug(Log::sceUtility, storeDialog->Shutdown());
 }
 
 static int sceUtilityStoreCheckoutInitStart(u32 paramsPtr) {
-	return hleLogError(Log::sceUtility, 0, "UNIMPL");
+	return hleLogInfo(Log::sceUtility, UtilityInitStart(UtilityDialogType::STORECHECKOUT, storeDialog, paramsPtr));
 }
 
-static int sceUtilityStoreCheckoutUpdate(int drawSpeed) {
-	return hleLogError(Log::sceUtility, 0, "UNIMPL");
+static int sceUtilityStoreCheckoutUpdate(int animSpeed) {
+	if (currentDialogType != UtilityDialogType::STORECHECKOUT) {
+		return hleLogDebug(Log::sceUtility, SCE_ERROR_UTILITY_WRONG_TYPE, "wrong dialog type");
+	}
+
+	return hleLogDebug(Log::sceUtility, storeDialog->Update(animSpeed));
 }
 
 static int sceUtilityStoreCheckoutGetStatus() {
-	return hleLogError(Log::sceUtility, 0, "UNIMPL");
+	if (currentDialogType != UtilityDialogType::STORECHECKOUT) {
+		return hleLogDebug(Log::sceUtility, SCE_ERROR_UTILITY_WRONG_TYPE, "wrong dialog type");
+	}
+
+	const PSPDialog::DialogStatus status = storeDialog->GetStatus();
+	CleanupDialogThreads();
+	if (oldStatus != status) {
+		oldStatus = status;
+		return hleLogDebug(Log::sceUtility, status, "status changed: %s", UtilityDialogStatusToString(status));
+	}
+	return hleLogVerbose(Log::sceUtility, status, "status: %s", UtilityDialogStatusToString(status));
 }
 
 // We don't implement game sharing: a placeholder dialog runs the normal lifecycle and reports that

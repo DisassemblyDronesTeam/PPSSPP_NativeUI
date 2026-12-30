@@ -556,6 +556,9 @@
     <ClCompile Include="Dialog\PSPHtmlViewerDialog.cpp">
       <Filter>Dialog</Filter>
     </ClCompile>
+    <ClCompile Include="Dialog\PSPStoreDialog.cpp">
+      <Filter>Dialog</Filter>
+    </ClCompile>
     <ClCompile Include="Debugger\DisassemblyManager.cpp">
       <Filter>Debugger</Filter>
     </ClCompile>
@@ -1909,6 +1912,9 @@
       <Filter>Dialog</Filter>
     </ClInclude>
     <ClInclude Include="Dialog\PSPHtmlViewerDialog.h">
+      <Filter>Dialog</Filter>
+    </ClInclude>
+    <ClInclude Include="Dialog\PSPStoreDialog.h">
       <Filter>Dialog</Filter>
     </ClInclude>
     <ClInclude Include="MIPS\JitCommon\JitState.h">

@@ -53,6 +53,7 @@ const char *UtilityDialogTypeToString(UtilityDialogType type) {
 	case UtilityDialogType::NPSIGNIN: return "NPSIGNIN";
 	case UtilityDialogType::HTMLVIEWER: return "HTMLVIEWER";
 	case UtilityDialogType::SAVEDATAERR: return "SAVEDATAERR";
+	case UtilityDialogType::STORECHECKOUT: return "STORECHECKOUT";
 	default: return "(unknown)";
 	}
 }

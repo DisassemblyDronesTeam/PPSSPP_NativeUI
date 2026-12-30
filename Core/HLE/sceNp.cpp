@@ -57,22 +57,47 @@ std::deque<NpAuthArgs> npAuthEvents;
 std::map<int, NpAuthHandler> npAuthHandlers;
 
 std::string NpEmulatedOnlineId() {
-	std::string id = SanitizeString(g_Config.sInfrastructureUsername, StringRestriction::AlphaNumDashUnderscore, 3, 16);
-	return id.empty() ? "PPSSPP" : id;
+	return EffectivePsnOnlineId();
 }
 
 std::string NpEmulatedAccountId() {
-	std::string id = NpEmulatedOnlineId();
-	id.resize(16, '0');
-	return id;
+	return EffectivePsnAccountId();
 }
 
 std::string NpEmulatedLoginId() {
-	return NpEmulatedOnlineId() + "@ppsspp.local";
+	return EffectivePsnLoginId();
 }
 
 std::string NpEmulatedPassword() {
-	return "ppsspp";
+	return EffectivePsnPassword();
+}
+
+static std::string CurrentNpOnlineId() {
+	if (g_Config.bEmulatePsnConnection) {
+		return NpEmulatedOnlineId();
+	}
+	// We'll sanitize an extra time here, just to be safe from ini modifications.
+	if (g_Config.sInfrastructureUsername == SanitizeString(g_Config.sInfrastructureUsername, StringRestriction::AlphaNumDashUnderscore, 3, 16)) {
+		return g_Config.sInfrastructureUsername;
+	}
+	return std::string();
+}
+
+static void RefreshNpIdentity() {
+	const std::string id = CurrentNpOnlineId();
+	const bool idChanged = npOnlineId != id;
+	if (idChanged) {
+		npOnlineId = id;
+	}
+	if (g_Config.bEmulatePsnConnection) {
+		if (idChanged || npSigninState != NP_SIGNIN_STATUS_SUCCESS) {
+			npSigninState = NP_SIGNIN_STATUS_SUCCESS;
+			__RtcTimeOfDay(&npSigninTimestamp);
+		}
+	} else if (npSigninState == NP_SIGNIN_STATUS_SUCCESS) {
+		npSigninState = NP_SIGNIN_STATUS_NONE;
+		npSigninTimestamp = {};
+	}
 }
 
 void __NpInit() {
@@ -81,10 +106,8 @@ void __NpInit() {
 	npAuthMemStat = {};
 	npSigninTimestamp = {};
 	npTitleId = {};
-	if (g_Config.bEmulatePsnConnection) {
-		npOnlineId = NpEmulatedOnlineId();
-		npSigninState = NP_SIGNIN_STATUS_SUCCESS;
-	}
+	npOnlineId.clear();
+	RefreshNpIdentity();
 }
 
 // Tickets data are in big-endian based on captured packets
@@ -170,17 +193,7 @@ static int sceNpInit()
 {
 	ERROR_LOG(Log::sceNet, "UNIMPL %s()", __FUNCTION__);
 
-	if (g_Config.bEmulatePsnConnection) {
-		npOnlineId = NpEmulatedOnlineId();
-		npSigninState = NP_SIGNIN_STATUS_SUCCESS;
-	} else {
-		// We'll sanitize an extra time here, just to be safe from ini modifications.
-		if (g_Config.sInfrastructureUsername == SanitizeString(g_Config.sInfrastructureUsername, StringRestriction::AlphaNumDashUnderscore, 3, 16)) {
-			npOnlineId = g_Config.sInfrastructureUsername;
-		} else {
-			npOnlineId.clear();
-		}
-	}
+	RefreshNpIdentity();
 	// NOTE: Checking validity and returning -1 here doesn't seem to work. Instead, we will fail to generate a ticket.
 	return hleLogError(Log::sceNet, 0, "UNIMPL");
 }
@@ -188,7 +201,9 @@ static int sceNpInit()
 static int sceNpTerm()
 {
 	// Reset sign in state, except while emulating a signed-in PSN connection.
-	if (!g_Config.bEmulatePsnConnection) {
+	if (g_Config.bEmulatePsnConnection) {
+		RefreshNpIdentity();
+	} else {
 		npSigninState = NP_SIGNIN_STATUS_NONE;
 	}
 
@@ -228,6 +243,7 @@ static int sceNpGetOnlineId(u32 idPtr)
 	if (!id.IsValid())
 		return hleLogError(Log::sceNet, SCE_NP_ERROR_INVALID_ARGUMENT, "invalid arg");
 
+	RefreshNpIdentity();
 	id.FillWithZero();
 	strncpy(id->data, npOnlineId.c_str(), sizeof(id->data));
 	id.NotifyWrite("NpGetOnlineId");
@@ -236,6 +252,7 @@ static int sceNpGetOnlineId(u32 idPtr)
 }
 
 int NpGetNpId(SceNpId* npid) {
+	RefreshNpIdentity();
 	// Callers make sure that the rest of npid is zero filled, which takes care of the terminator.
 	strncpy(npid->handle.data, npOnlineId.c_str(), sizeof(npid->handle.data));
 	return 0;
@@ -243,6 +260,7 @@ int NpGetNpId(SceNpId* npid) {
 
 static int sceNpGetNpId(u32 idPtr)
 {
+	RefreshNpIdentity();
 	auto id = PSPPointer<SceNpId>::Create(idPtr);
 	if (!id.IsValid())
 		return hleLogError(Log::sceNet, SCE_NP_ERROR_INVALID_ARGUMENT, "invalid arg");
@@ -309,6 +327,7 @@ static int sceNpGetUserProfile(u32 profilePtr)
 	if (!profile.IsValid())
 		return hleLogError(Log::sceNet, SCE_NP_ERROR_INVALID_ARGUMENT, "invalid arg");
 
+	RefreshNpIdentity();
 	profile.FillWithZero();
 	strncpy(profile->userId.handle.data, npOnlineId.c_str(), sizeof(profile->userId.handle.data));
 	truncate_cpy(profile->icon.data, sizeof(profile->icon.data), npAvatarUrl);
@@ -453,6 +472,7 @@ int sceNpAuthGetTicket(u32 requestId, u32 bufferAddr, u32 length) {
 		return hleLogError(Log::sceNet, SCE_NP_AUTH_ERROR_INVALID_ARGUMENT, "invalid arg");
 	}
 
+	RefreshNpIdentity();
 	// We have validated, and this will be empty if the ID is bad.
 	if (npOnlineId.empty()) {
 		auto n = GetI18NCategory(I18NCat::NETWORKING);

@@ -836,6 +836,46 @@ static std::string DefaultInfrastructureUsername() {
 	return std::string();
 }
 
+std::string EffectivePsnOnlineId() {
+	const std::string id = SanitizeString(g_Config.sPsnOnlineId, StringRestriction::AlphaNumDashUnderscore, 3, 16);
+	if (!id.empty()) {
+		return id;
+	}
+	const std::string fallback = SanitizeString(g_Config.sInfrastructureUsername, StringRestriction::AlphaNumDashUnderscore, 3, 16);
+	return fallback.empty() ? "PPSSPP" : fallback;
+}
+
+std::string EffectivePsnAccountId() {
+	std::string id = SanitizeString(g_Config.sPsnAccountId, StringRestriction::AlphaNumDashUnderscore, 3, 16);
+	if (id.empty()) {
+		id = EffectivePsnOnlineId();
+	}
+	id.resize(16, '0');
+	return id;
+}
+
+std::string EffectivePsnLoginId() {
+	if (!g_Config.sPsnLoginId.empty()) {
+		return g_Config.sPsnLoginId;
+	}
+	return EffectivePsnOnlineId() + "@ppsspp.local";
+}
+
+std::string EffectivePsnPassword() {
+	return g_Config.sPsnPassword.empty() ? "ppsspp" : g_Config.sPsnPassword;
+}
+
+std::string EffectiveWifiConnectionName(int profileId) {
+	if (profileId == 1 && !g_Config.sWifiConnectionName.empty()) {
+		return g_Config.sWifiConnectionName;
+	}
+	return "NetConf" + std::to_string(profileId);
+}
+
+std::string EffectiveWifiSSID() {
+	return g_Config.sWifiSSID.empty() ? "Wifi" : g_Config.sWifiSSID;
+}
+
 bool DisplayLayoutConfig::InternalRotationIsPortrait() const {
 	return (iInternalScreenRotation == ROTATION_LOCKED_VERTICAL || iInternalScreenRotation == ROTATION_LOCKED_VERTICAL180) && !g_Config.bSkipBufferEffects;
 }
@@ -1496,6 +1536,12 @@ static constexpr ConfigSetting networkSettings[] = {
 	ConfigSetting("UPnPUseOriginalPort", SETTING(g_Config, bUPnPUseOriginalPort), false, CfgFlag::PER_GAME)
 		.Label(I18NCat::NETWORKING, "UPnP use original port", "UPnP use original port (Enabled = PSP compatibility)"),
 	ConfigSetting("InfrastructureUsername", SETTING(g_Config, sInfrastructureUsername), &DefaultInfrastructureUsername, CfgFlag::PER_GAME),
+	ConfigSetting("PsnOnlineId", SETTING(g_Config, sPsnOnlineId), "", CfgFlag::PER_GAME),
+	ConfigSetting("PsnAccountId", SETTING(g_Config, sPsnAccountId), "", CfgFlag::PER_GAME),
+	ConfigSetting("PsnLoginId", SETTING(g_Config, sPsnLoginId), "", CfgFlag::PER_GAME),
+	ConfigSetting("PsnPassword", SETTING(g_Config, sPsnPassword), "", CfgFlag::PER_GAME),
+	ConfigSetting("WifiConnectionName", SETTING(g_Config, sWifiConnectionName), "", CfgFlag::PER_GAME),
+	ConfigSetting("WifiSSID", SETTING(g_Config, sWifiSSID), "", CfgFlag::PER_GAME),
 	ConfigSetting("InfrastructureAutoDNS", SETTING(g_Config, bInfrastructureAutoDNS), true, CfgFlag::PER_GAME)
 		.Label(I18NCat::NETWORKING, "Autoconfigure"),
 	ConfigSetting("AllowSavestateWhileConnected", SETTING(g_Config, bAllowSavestateWhileConnected), false, CfgFlag::DONT_SAVE),

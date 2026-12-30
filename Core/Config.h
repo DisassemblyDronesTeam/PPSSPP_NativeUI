@@ -686,6 +686,14 @@ public:
 	bool bAdhocServerShowPlayerPorts;
 	std::string sInfrastructureDNSServer;
 	std::string sInfrastructureUsername;  // Username used for Infrastructure play. Different restrictions.
+	// Local PSN identity overrides. Empty means derive from the Infrastructure username.
+	std::string sPsnOnlineId;
+	std::string sPsnAccountId;
+	std::string sPsnLoginId;
+	std::string sPsnPassword;
+	// Local Wi-Fi connection profile overrides. Empty means use the built-in defaults.
+	std::string sWifiConnectionName;
+	std::string sWifiSSID;
 	bool bInfrastructureAutoDNS;
 	bool bAllowSavestateWhileConnected;  // Developer option, ini-only. No normal users need this, it's always wrong to save/load state when online.
 	bool bAllowSpeedControlWhileConnected;  // Useful in some games but not recommended.
@@ -938,6 +946,15 @@ private:
 
 std::string CreateRandMAC();
 std::string DefaultProAdhocServer();
+
+// Local PSN and Wi-Fi identity helpers. An empty override derives from the Infrastructure
+// username or the built-in defaults.
+std::string EffectivePsnOnlineId();
+std::string EffectivePsnAccountId();
+std::string EffectivePsnLoginId();
+std::string EffectivePsnPassword();
+std::string EffectiveWifiConnectionName(int profileId);
+std::string EffectiveWifiSSID();
 
 // The frame rate limit for an alternative speed. Unlimited (0) and disabled (negative) stay as they are.
 inline int AltSpeedPercentToFps(int percent) {

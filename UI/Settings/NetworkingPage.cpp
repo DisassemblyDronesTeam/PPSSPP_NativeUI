@@ -238,6 +238,29 @@ void BuildNetworkingSettings(SettingsPage *page) {
 		return usernameChoice;
 	});
 
+	page->Custom({ I18NCat::NETWORKING, "Wi-Fi connection name" }, [host](UI::ViewGroup *parent) -> UI::View * {
+		auto n = GetI18NCategory(I18NCat::NETWORKING);
+		const std::string defaultName = EffectiveWifiConnectionName(1);
+		PopupTextInputChoice *choice = parent->Add(new PopupTextInputChoice(host->PageRequesterToken(), &g_Config.sWifiConnectionName, n->T("Wi-Fi connection name"), defaultName, 63, host->PageScreenManager()));
+		choice->SetRestriction(StringRestriction::NoInvisibleFormatting, 0);
+		choice->SetShadowText(defaultName);
+		choice->OnChange.Add([host](UI::EventParams &) {
+			host->RecreatePageViews();
+		});
+		return choice;
+	}).Hint({I18NCat::NETWORKING, "WifiConnectionNameHint", "Name of the local Wi-Fi connection. Leave blank to use NetConf1."});
+	page->Custom({ I18NCat::NETWORKING, "Wi-Fi SSID" }, [host](UI::ViewGroup *parent) -> UI::View * {
+		auto n = GetI18NCategory(I18NCat::NETWORKING);
+		const std::string defaultSsid = EffectiveWifiSSID();
+		PopupTextInputChoice *choice = parent->Add(new PopupTextInputChoice(host->PageRequesterToken(), &g_Config.sWifiSSID, n->T("Wi-Fi SSID"), defaultSsid, 31, host->PageScreenManager()));
+		choice->SetRestriction(StringRestriction::NoInvisibleFormatting, 0);
+		choice->SetShadowText(defaultSsid);
+		choice->OnChange.Add([host](UI::EventParams &) {
+			host->RecreatePageViews();
+		});
+		return choice;
+	}).Hint({I18NCat::NETWORKING, "WifiSSIDHint", "SSID of the local Wi-Fi connection. Leave blank to use Wifi."});
+
 	page->Setting(&g_Config.bInfrastructureAutoDNS);
 	page->Custom("DNS server", [host](UI::ViewGroup *parent) -> UI::View * {
 		return parent->Add(new PopupTextInputChoice(host->PageRequesterToken(), &g_Config.sInfrastructureDNSServer, T(I18NCat::NETWORKING, "DNS server"), "", 32, host->PageScreenManager()));

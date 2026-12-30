@@ -575,6 +575,7 @@
     <ClCompile Include="Dialog\PSPNetconfDialog.cpp" />
     <ClCompile Include="Dialog\PSPNpSigninDialog.cpp" />
     <ClCompile Include="Dialog\PSPHtmlViewerDialog.cpp" />
+    <ClCompile Include="Dialog\PSPStoreDialog.cpp" />
     <ClCompile Include="Dialog\PSPOskDialog.cpp" />
     <ClCompile Include="Dialog\PSPPlaceholderDialog.cpp" />
     <ClCompile Include="Dialog\PSPSaveDialog.cpp" />
@@ -924,6 +925,7 @@
     <ClInclude Include="Dialog\PSPNetconfDialog.h" />
     <ClInclude Include="Dialog\PSPNpSigninDialog.h" />
     <ClInclude Include="Dialog\PSPHtmlViewerDialog.h" />
+    <ClInclude Include="Dialog\PSPStoreDialog.h" />
     <ClInclude Include="Dialog\PSPOskDialog.h" />
     <ClInclude Include="Dialog\PSPPlaceholderDialog.h" />
     <ClInclude Include="Dialog\PSPSaveDialog.h" />

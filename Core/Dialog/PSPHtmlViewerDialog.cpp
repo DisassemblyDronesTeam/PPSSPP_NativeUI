@@ -106,6 +106,7 @@ int PSPHtmlViewerDialog::Init(u32 paramAddr) {
 		url_ = ReadUrl(param->homeUrl);
 	}
 	started_ = true;
+	localStore_.Reset();
 	scrollPos_ = 0.0f;
 	framesUpHeld_ = 0;
 	framesDownHeld_ = 0;
@@ -133,6 +134,18 @@ int PSPHtmlViewerDialog::Update(int animSpeed) {
 	UpdateFade(animSpeed);
 
 	StartDraw();
+	if (IsPlayStationStoreUrl(url_)) {
+		const LocalStoreResult result = localStore_.Update(buttons, CTRL_CROSS, CTRL_CIRCLE, ImageID("I_CROSS"), ImageID("I_CIRCLE"), fadeValue, IsFadingOut(), false);
+		if (result != LocalStoreResult::NONE) {
+			if (params_.IsValid()) {
+				params_->result = 0;
+				params_.NotifyWrite("DialogResult");
+			}
+			StartFade(false);
+		}
+		EndDraw();
+		return 0;
+	}
 	PPGeDrawRect(0, 0, 480, 272, CalcFadedColor(0xC0C8B2AC));
 	if (hasUrl) {
 		DisplayMessage2(std::string(di->T("The game wants to open a web page:")) + "\n\n" + url_);
@@ -197,12 +210,13 @@ void PSPHtmlViewerDialog::ResetState() {
 	workMemory_ = 0;
 	started_ = false;
 	params_ = 0;
+	localStore_.Reset();
 }
 
 void PSPHtmlViewerDialog::DoState(PointerWrap &p) {
 	PSPDialog::DoState(p);
 
-	auto s = p.Section("PSPHtmlViewerDialog", 1);
+	auto s = p.Section("PSPHtmlViewerDialog", 1, 2);
 	if (!s)
 		return;
 
@@ -210,6 +224,11 @@ void PSPHtmlViewerDialog::DoState(PointerWrap &p) {
 	Do(p, url_);
 	Do(p, workMemory_);
 	Do(p, started_);
+	if (s >= 2) {
+		localStore_.DoState(p);
+	} else if (p.mode == p.MODE_READ) {
+		localStore_.Reset();
+	}
 }
 
 pspUtilityDialogCommon *PSPHtmlViewerDialog::GetCommonParam() {
