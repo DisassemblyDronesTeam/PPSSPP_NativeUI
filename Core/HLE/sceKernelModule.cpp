@@ -1143,8 +1143,31 @@ static bool LoadedModulesExportImposeNid(std::string_view libraryName, u32 nid) 
 	return false;
 }
 
+static bool LoadedModulesExportNpNid(std::string_view libraryName, u32 nid) {
+	u32 error;
+	for (SceUID moduleId : loadedModules) {
+		PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
+		if (!module) {
+			continue;
+		}
+		for (const FuncSymbolExport &func : module->exportedFuncs) {
+			if (func.nid == nid && equals(libraryName, func.moduleName)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static bool FuncIsLLEOverride(std::string_view module, u32 nid) {
 	if (g_lleImposeFirmwareActive && g_Config.bLLEImpose && (module == "sceImpose" || module == "sceImpose_driver") && LoadedModulesExportImposeNid(module, nid)) {
+		return true;
+	}
+	// The firmware np.prx keeps its initialized state internally, which only its own
+	// sceNpInit/sceNpTerm maintain. Let those two run from it so its remaining exports
+	// don't return SCE_NP_ERROR_NOT_INITIALIZED. The other shared functions stay HLE
+	// so they keep returning the emulated identity.
+	if (g_Config.bEmulatePsnConnection && module == "sceNp" && (nid == 0x857B47D3 || nid == 0x37E1E274) && LoadedModulesExportNpNid(module, nid)) {
 		return true;
 	}
 	if (module != "sceUtility") {

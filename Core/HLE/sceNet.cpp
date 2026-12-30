@@ -94,6 +94,9 @@ static std::recursive_mutex apctlEvtMtx;
 static std::deque<ApctlArgs> apctlEvents;
 // The state a scan started from, restored when a user scan completes.
 static u32 apctlScanReturnState = PSP_NET_APCTL_STATE_DISCONNECTED;
+// Under PSN emulation APctl starts at GOT_IP. The netconf plugin blocks its settings while
+// connected, so report that forced idle state to it as disconnected until it connects itself.
+static bool apctlNetconfSyntheticIdle = false;
 // Never delivered: the apctl thread waits this event's error field in microseconds before the next one. A scan
 // takes about 2.2s, and its request event comes at once (pspautotests net/inet/apscan2).
 static const u32 APCTL_EVENT_INTERNAL_WAIT = 0x1000;
@@ -741,7 +744,7 @@ void netValidateLoopMemory() {
 
 // This feels like a dubious proposition, mostly...
 void __NetDoState(PointerWrap &p) {
-	auto s = p.Section("sceNet", 1, 10);
+	auto s = p.Section("sceNet", 1, 11);
 	if (!s)
 		return;
 
@@ -813,6 +816,11 @@ void __NetDoState(PointerWrap &p) {
 		Do(p, apctlScanReturnState);
 	} else if (p.mode == p.MODE_READ) {
 		apctlScanReturnState = PSP_NET_APCTL_STATE_DISCONNECTED;
+	}
+	if (s >= 11) {
+		Do(p, apctlNetconfSyntheticIdle);
+	} else if (p.mode == p.MODE_READ) {
+		apctlNetconfSyntheticIdle = g_Config.bEmulatePsnConnection && netApctlState == PSP_NET_APCTL_STATE_GOT_IP;
 	}
 	__NetInetDoState(p, s >= 8, s >= 9);
 
@@ -1372,6 +1380,7 @@ static int sceNetApctlInit(MIPSState *mips, int stackSize, int initPriority) {
 
 	apctlEvents.clear();
 	netApctlState = PSP_NET_APCTL_STATE_DISCONNECTED;
+	apctlNetconfSyntheticIdle = g_Config.bEmulatePsnConnection;
 
 	if (g_Config.bEmulatePsnConnection) {
 		netApctlInfoId = 1;
@@ -1440,6 +1449,7 @@ int NetApctl_Term() {
 
 	g_netApctlInited = false;
 	netApctlState = PSP_NET_APCTL_STATE_DISCONNECTED;
+	apctlNetconfSyntheticIdle = false;
 	return 0;
 }
 
@@ -1654,6 +1664,14 @@ static int sceNetApctlDelHandler(u32 handlerID) {
 	return NetApctl_DelHandler(handlerID);
 }
 
+static bool IsNetconfPluginCaller(MIPSState *mips) {
+	char desc[256];
+	if (!mips || !DescribeModuleAddress(mips->pc, desc, sizeof(desc))) {
+		return false;
+	}
+	return startsWith(desc, "sceVshNetconf");
+}
+
 int sceNetApctlConnect(MIPSState *mips, int confId) {
 	if (!NetWlanEnabled())
 		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_WLAN_SWITCH_OFF);
@@ -1661,6 +1679,10 @@ int sceNetApctlConnect(MIPSState *mips, int confId) {
 		return hleLogError(Log::sceNet, 0x80110602, "bad profile %d", confId);
 	if (confId > 9)
 		return hleLogError(Log::sceNet, SCE_ERROR_NETPARAM_BAD_NETCONF, "bad profile %d", confId);
+
+	if (IsNetconfPluginCaller(mips)) {
+		apctlNetconfSyntheticIdle = false;
+	}
 
 	const bool alreadyConnected = g_Config.bEmulatePsnConnection && netApctlState == PSP_NET_APCTL_STATE_GOT_IP;
 	if (netApctlState != PSP_NET_APCTL_STATE_DISCONNECTED && !alreadyConnected)
@@ -1707,7 +1729,7 @@ bool __NetApctlConnected() {
 	return netApctlState >= PSP_NET_APCTL_STATE_GOT_IP;
 }
 
-static int sceNetApctlGetState(u32 pStateAddr) {
+static int sceNetApctlGetState(MIPSState *mips, u32 pStateAddr) {
 	// PES 2009 only calls sceNetApctlInit when this fails. pspautotests net/adhoc/apctlinit
 	if (!g_netApctlInited) {
 		return hleLogWarning(Log::sceNet, SCE_NET_APCTL_ERROR_NOT_INITIALIZED, "not initialized");
@@ -1716,7 +1738,11 @@ static int sceNetApctlGetState(u32 pStateAddr) {
 	// Valid Arguments
 	if (Memory::IsValid4AlignedAddress(pStateAddr)) {
 		// Return Thread Status
-		Memory::WriteUnchecked_U32(NetApctl_GetState(), pStateAddr);
+		u32 state = NetApctl_GetState();
+		if (apctlNetconfSyntheticIdle && state == PSP_NET_APCTL_STATE_GOT_IP && IsNetconfPluginCaller(mips)) {
+			state = PSP_NET_APCTL_STATE_DISCONNECTED;
+		}
+		Memory::WriteUnchecked_U32(state, pStateAddr);
 		// Return Success
 		return hleLogDebug(Log::sceNet, 0);
 	}
